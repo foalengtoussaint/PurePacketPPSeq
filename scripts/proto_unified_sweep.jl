@@ -209,6 +209,7 @@ function propose_motif_at_spike(
     # 2. Choose active channels using exact E_max-amortized motif cost (matching m3_motif.jl:321)
     T_span = ds.T_total
     best_k = 0; best_E_net = -Inf; best_pkts = Packet[]; best_mu_med = 0.0
+    best_tax_dict = 0.0; best_E_max = 1.0; best_N_tot_ch = 1; best_ev_birth = 0.0
     max_k = min(length(cands), 20)
     for k in 1:max_k
         prefix = cands[1:k]
@@ -243,6 +244,10 @@ function propose_motif_at_spike(
             best_k = k
             best_pkts = pkts_c
             best_mu_med = mu_c
+            best_tax_dict = tax_dict
+            best_E_max = E_max
+            best_N_tot_ch = max(1, N_tot_ch)
+            best_ev_birth = llr_sum - (log(max(1.0, M_slots / E_max)) + 1.0 + 0.5 * log(Float64(max(1, nw_sum))))
         end
     end
     (best_k < 2 || best_E_net <= 0.0) && return nothing
@@ -252,7 +257,7 @@ function propose_motif_at_spike(
     m = PurePacketMotif(new_mid, best_pkts, R_max, N_ch)
     update_motif_bounds!(m; bg_rates=bg_rates)
     tau_new = clamp(t_s + best_mu_med, max(0.0, -m.delta_left), max(0.0, ds.T_total - m.delta_right))
-    return (motif=m, tau=tau_new, score=best_E_net)
+    return (motif=m, tau=tau_new, score=best_E_net, tax_dict=best_tax_dict, E_max=best_E_max, N_tot_ch=best_N_tot_ch, ev_birth=best_ev_birth)
 end
 
 # Run the unified descending-S spike-driven prototype
@@ -442,7 +447,41 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
             end
         end
 
-        n_m_birth = 0; n_o_birth = 0; n_p_birth = 0; n_swaps = 0; n_assign = 0; n_tried_m = 0; n_tried_m_asgn = 0
+        n_m_birth = 0; n_o_birth = 0; n_p_birth = 0; n_swaps = 0; n_assign = 0; n_tried_m = 0; n_tried_m_asgn = 0; n_killed_in_sw = 0
+        motif_decay = Dict{Int, NamedTuple{(:n_seen, :N_tot_ch, :E_max, :ev, :tax_dict), Tuple{Int, Int, Float64, Float64, Float64}}}()
+
+        function kill_motif_in_sweep!(mid_k::Int)
+            haskey(motifs, mid_k) || return
+            mk = motifs[mid_k]
+            occs_k = copy(get(motif_occs_tau, mid_k, Tuple{Float64, Int}[]))
+            first_rel = N_spk
+            for (tau_k, eid_k) in occs_k
+                if haskey(occurrences, eid_k)
+                    ok = occurrences[eid_k]
+                    add_occ_to_rates!(ok, mk; sign=-1.0, refresh=false)
+                    il_k = searchsortedfirst(ds.t, ok.tau + mk.delta_left)
+                    ir_k = searchsortedlast(ds.t, ok.tau + mk.delta_right)
+                    il_k < first_rel && (first_rel = il_k)
+                    @inbounds for j in il_k:ir_k
+                        assign[j].event_id == eid_k && (assign[j] = SpikeAssignment(0, 0))
+                    end
+                    delete!(occurrences, eid_k)
+                end
+                idx_all = searchsortedfirst(all_occs_tau, (tau_k, eid_k))
+                if idx_all <= length(all_occs_tau) && all_occs_tau[idx_all] == (tau_k, eid_k)
+                    deleteat!(all_occs_tau, idx_all)
+                end
+            end
+            for ch_del in unique(p.channel for p in mk.packets)
+                ch_del <= N_ch && filter!(x -> x != mid_k, chan_to_motifs[ch_del])
+            end
+            delete!(motif_occs_tau, mid_k)
+            delete!(motif_stats, mid_k)
+            delete!(motif_decay, mid_k)
+            delete!(motifs, mid_k)
+            refresh_S_from!(S, ds.t, lam_pool, first_rel)
+            n_killed_in_sw += 1
+        end
 
         # Release an occurrence's assigned spikes back to background (assumes it is already unmasked from rates)
         function release_old_occ!(old_eid::Int)
@@ -492,6 +531,30 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
         # Also cap max motif births attempted only by natural Dickman trigger (no artificial top-K)
         for s_idx in order
             t_s = ds.t[s_idx]; c_s = ds.neuron[s_idx]
+            # Exact Gamma-Poisson in-sweep decay for newly born motifs on channel c_s
+            if !isempty(motif_decay) && !isempty(chan_to_motifs[c_s])
+                to_kill = Int[]
+                for mid_d in chan_to_motifs[c_s]
+                    haskey(motif_decay, mid_d) || continue
+                    haskey(motifs, mid_d) || continue
+                    md = motif_decay[mid_d]
+                    n_s_new = md.n_seen + 1
+                    motif_decay[mid_d] = (n_seen=n_s_new, N_tot_ch=md.N_tot_ch, E_max=md.E_max, ev=md.ev, tax_dict=md.tax_dict)
+                    E_cur = length(get(motif_occs_tau, mid_d, Tuple{Float64, Int}[]))
+                    if E_cur == 0
+                        push!(to_kill, mid_d)
+                    else
+                        f = clamp(Float64(n_s_new) / Float64(md.N_tot_ch), 0.0, 1.0)
+                        E_hat = md.E_max <= 1.0 ? Float64(E_cur) : Float64(E_cur) + (1.0 - f) * Float64(E_cur) / (1.0 / (md.E_max - 1.0) + f)
+                        if md.ev - Float64(E_cur) * (md.tax_dict / E_hat) < 0.0
+                            push!(to_kill, mid_d)
+                        end
+                    end
+                end
+                for mid_k in to_kill
+                    kill_motif_in_sweep!(mid_k)
+                end
+            end
             S_live = S[s_idx]
             old_eid = assign[s_idx].event_id
             old_occ = (old_eid > 0 && haskey(occurrences, old_eid)) ? occurrences[old_eid] : nothing
@@ -749,6 +812,10 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
                 motif_stats[best_new_occ.mid] = (n=st.n, s1=st.s1, s2=st.s2, c_tot=st.c_tot + occ_new.amplitude)
                 online_update_motif!(best_new_occ.mid)
                 add_occ_to_rates!(occ_new, m; sign=1.0)
+                if haskey(motif_decay, best_new_occ.mid)
+                    md = motif_decay[best_new_occ.mid]
+                    motif_decay[best_new_occ.mid] = (n_seen=md.n_seen, N_tot_ch=md.N_tot_ch, E_max=md.E_max, ev=md.ev + best_new_occ.dlp + old_dlp, tax_dict=md.tax_dict)
+                end
                 n_o_birth += 1
             elseif kind == 3
                 mid_p = best_new_pkt.mid
@@ -860,6 +927,7 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
                             end
                         end
                         motif_stats[mid] = st0
+                        motif_decay[mid] = (n_seen=0, N_tot_ch=cand.N_tot_ch, E_max=cand.E_max, ev=cand.ev_birth, tax_dict=cand.tax_dict)
                         add_occ_to_rates!(occ0, cand.motif; sign=1.0)
                         n_m_birth += 1
                     end
@@ -937,8 +1005,8 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
         # Background update (log-mean-exp normalized local 200-spike rate)
         PurePacketPPSeq.update_local_200spk_bg!(ou_ctx, bg_rates, assign, ds.t, ds.neuron, ds.T_total)
         n_fg = count(a -> a.event_id > 0, assign)
-        println(@sprintf("[sw=%2d] K_hat=%5.0f (S*=%.2f) | tried_m=%3d (asgn=%2d) +m=%2d +o=%3d +p=%2d sw=%2d | live: M=%2d E=%3d fg=%4d (%.2f%%) | %.2f s",
-            sw, ex.K_hat, isfinite(ex.S_star) ? ex.S_star : 0.0, n_tried_m, n_tried_m_asgn, n_m_birth, n_o_birth, n_p_birth, n_swaps,
+        println(@sprintf("[sw=%2d] K_hat=%5.0f (S*=%.2f) | tried_m=%3d (asgn=%2d) +m=%2d -m=%2d +o=%3d +p=%2d sw=%2d | live: M=%2d E=%3d fg=%4d (%.2f%%) | %.2f s",
+            sw, ex.K_hat, isfinite(ex.S_star) ? ex.S_star : 0.0, n_tried_m, n_tried_m_asgn, n_m_birth, n_killed_in_sw, n_o_birth, n_p_birth, n_swaps,
             length(motifs), length(occurrences), n_fg, 100.0*n_fg/N_spk, time() - t0_sw)); flush(stdout)
     end
 
@@ -1020,5 +1088,5 @@ let
     end
     pr = sortperm(spk_t)
     ds_s = SpikeDataset(spk_t[pr], spk_c[pr]; N_channels=N_units, T_total=T_s)
-    run_prototype("SYNTHETIC (6 motifs, shifting bg)", ds_s; sweeps=5, seed=42)
+    run_prototype("SYNTHETIC (6 motifs, shifting bg)", ds_s; sweeps=10, seed=42)
 end
