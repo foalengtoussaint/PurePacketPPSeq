@@ -447,7 +447,140 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
             end
         end
 
-        n_m_birth = 0; n_o_birth = 0; n_p_birth = 0; n_swaps = 0; n_assign = 0; n_tried_m = 0; n_tried_m_asgn = 0; n_killed_in_sw = 0
+        n_m_birth = 0; n_o_birth = 0; n_p_birth = 0; n_swaps = 0; n_assign = 0; n_tried_m = 0; n_tried_m_asgn = 0; n_killed_in_sw = 0; n_occ_kill_in_sw = 0; n_pkt_kill_in_sw = 0
+        checked_occ = Set{Int}()
+        checked_pkt = Set{Tuple{Int, Int}}()
+
+        # Score packet p of motif mid against live lam_all (exact mirror of Move 4)
+        function score_packet_against_lam(mid_p::Int, p_idx::Int)::Float64
+            haskey(motifs, mid_p) || return -Inf
+            m_p = motifs[mid_p]
+            (1 <= p_idx <= length(m_p.packets)) || return -Inf
+            length(m_p.packets) <= 2 && return Inf # keep at least 2 packets per motif
+            ol_p = get(motif_occs_tau, mid_p, Tuple{Float64, Int}[])
+            isempty(ol_p) && return -Inf
+            pkt_p = m_p.packets[p_idx]
+            c_p = pkt_p.channel
+            sig_p = sqrt(pkt_p.var); inv_2s2 = 0.5 / pkt_p.var
+            norm_c = pkt_p.mass / (sqrt(2π) * sig_p)
+            ch_spks_p = ds.chan_to_spikes[c_p]
+            st_p = get(motif_stats, mid_p, nothing)
+            n_tot_p = st_p !== nothing && p_idx <= length(st_p.n) ? round(Int, st_p.n[p_idx]) : 0
+            c_tot_p = st_p !== nothing ? max(st_p.c_tot, 1e-6) : Float64(length(ol_p))
+
+            llr_p = -c_tot_p * pkt_p.mass
+            for (tk, ek) in ol_p
+                haskey(occurrences, ek) || continue
+                amp_k = occurrences[ek].amplitude
+                t_pred = tk + pkt_p.mu
+                j0 = searchsortedfirst(ch_spks_p, t_pred - 3.5 * sig_p, lt=(a, b) -> ds.t[a] < b)
+                j1 = searchsortedlast(ch_spks_p, t_pred + 3.5 * sig_p, lt=(a, b) -> a < ds.t[b])
+                @inbounds for j_ptr in j0:j1
+                    j = ch_spks_p[j_ptr]
+                    (assign[j].event_id == 0 || (assign[j].event_id == ek && assign[j].packet_idx == p_idx)) || continue
+                    dt_j = (ds.t[j] - tk) - pkt_p.mu
+                    rv = amp_k * norm_c * exp(-dt_j * dt_j * inv_2s2)
+                    denom = max(lam_all[j] - (assign[j].event_id == ek && assign[j].packet_idx == p_idx ? rv : 0.0), lam_bg[j], 1e-6)
+                    llr_p += log1p(rv / denom)
+                end
+            end
+            lp_with = PurePacketPPSeq.compute_motif_channel_log_prior(m_p.chan_to_packets, N_ch)
+            filter!(x -> x != p_idx, m_p.chan_to_packets[c_p])
+            lp_without = PurePacketPPSeq.compute_motif_channel_log_prior(m_p.chan_to_packets, N_ch)
+            push!(m_p.chan_to_packets[c_p], p_idx)
+            gap_d = minimum((abs(pkt_p.mu - pq.mu) for pq in m_p.packets if pq.id != pkt_p.id); init=abs(pkt_p.mu))
+            occ_dens_p = Float64(length(occurrences)) / max(ds.T_total, 1e-6)
+            cost_gap = PurePacketPPSeq.compute_packet_continuous_and_gap_tax(
+                gap_d, sig_p, 0.0, max(1, n_tot_p);
+                E_occ=c_tot_p, occ_density=occ_dens_p, bg_rate=max(bg_rates[c_p], 1e-12), a_p=pkt_p.mass
+            )
+            delta_prior = (lp_with - lp_without) - pkt_p.mass - sqrt(2π) * bg_rates[c_p] * sig_p - cost_gap
+            return llr_p + delta_prior
+        end
+
+        function drop_packet_in_sweep!(mid_p::Int, p_drop::Int; ev_drop::Float64=0.0)
+            haskey(motifs, mid_p) || return
+            m_p = motifs[mid_p]
+            (1 <= p_drop <= length(m_p.packets)) || return
+            pkt_d = m_p.packets[p_drop]
+            c_d = pkt_d.channel
+            sig_d = sqrt(pkt_d.var); inv_2s2 = 0.5 / pkt_d.var
+            norm_c = pkt_d.mass / (sqrt(2π) * sig_d)
+            ch_spks_d = ds.chan_to_spikes[c_d]
+            first_rel = N_spk
+            for (tk, ek) in get(motif_occs_tau, mid_p, Tuple{Float64, Int}[])
+                haskey(occurrences, ek) || continue
+                ok = occurrences[ek]
+                t_pred = tk + pkt_d.mu
+                j0 = searchsortedfirst(ch_spks_d, t_pred - 3.5 * sig_d, lt=(a, b) -> ds.t[a] < b)
+                j1 = searchsortedlast(ch_spks_d, t_pred + 3.5 * sig_d, lt=(a, b) -> a < ds.t[b])
+                @inbounds for j_ptr in j0:j1
+                    j = ch_spks_d[j_ptr]
+                    dt_j = (ds.t[j] - tk) - pkt_d.mu
+                    rv = ok.amplitude * norm_c * exp(-dt_j * dt_j * inv_2s2)
+                    lam_all[j] = max(lam_bg[j], lam_all[j] - rv)
+                    lam_pool[j] = max(lam_pool_bg[j], lam_pool[j] - rv)
+                    j < first_rel && (first_rel = j)
+                end
+                il_o = searchsortedfirst(ds.t, tk + m_p.delta_left)
+                ir_o = searchsortedlast(ds.t, tk + m_p.delta_right)
+                @inbounds for j in il_o:ir_o
+                    if assign[j].event_id == ek
+                        pj = assign[j].packet_idx
+                        if pj == p_drop
+                            assign[j] = SpikeAssignment(0, 0)
+                        elseif pj > p_drop
+                            assign[j] = SpikeAssignment(ek, pj - 1)
+                        end
+                    end
+                end
+                if p_drop <= length(ok.counts)
+                    deleteat!(ok.counts, p_drop); deleteat!(ok.sum_t, p_drop); deleteat!(ok.sum_t2, p_drop)
+                end
+            end
+            deleteat!(m_p.packets, p_drop)
+            for (q, pq) in enumerate(m_p.packets); pq.id = q; end
+            for v in m_p.chan_to_packets; empty!(v); end
+            fill!(m_p.chan_active, false)
+            for (q, pq) in enumerate(m_p.packets)
+                push!(m_p.chan_to_packets[pq.channel], q)
+                m_p.chan_active[pq.channel] = true
+            end
+            if !m_p.chan_active[c_d] && c_d <= N_ch
+                filter!(x -> x != mid_p, chan_to_motifs[c_d])
+            end
+            keep_cols = [q for q in 1:size(m_p.W, 2) if q != p_drop]
+            m_p.W = isempty(keep_cols) ? zeros(size(m_p.W, 1), 0) : m_p.W[:, keep_cols]
+            if haskey(motif_stats, mid_p)
+                st_p = motif_stats[mid_p]
+                if p_drop <= length(st_p.n)
+                    deleteat!(st_p.n, p_drop); deleteat!(st_p.s1, p_drop); deleteat!(st_p.s2, p_drop)
+                end
+            end
+            if haskey(motif_decay, mid_p)
+                md_p = motif_decay[mid_p]
+                motif_decay[mid_p] = (n_seen=md_p.n_seen, N_tot_ch=md_p.N_tot_ch, E_max=md_p.E_max, ev=md_p.ev - ev_drop, tax_dict=md_p.tax_dict)
+            end
+            # Remap checked_pkt indices for q > p_drop on mid_p
+            new_cp = Tuple{Int, Int}[]
+            for (mm, qq) in checked_pkt
+                if mm == mid_p
+                    qq < p_drop && push!(new_cp, (mm, qq))
+                    qq > p_drop && push!(new_cp, (mm, qq - 1))
+                else
+                    push!(new_cp, (mm, qq))
+                end
+            end
+            empty!(checked_pkt); union!(checked_pkt, new_cp)
+            if isempty(m_p.packets)
+                kill_motif_in_sweep!(mid_p)
+            else
+                PurePacketPPSeq.update_motif_bounds!(m_p; bg_rates=bg_rates)
+                max_abs_delta = max(max_abs_delta, abs(m_p.delta_left), abs(m_p.delta_right))
+                refresh_S_from!(S, ds.t, lam_pool, first_rel)
+            end
+            n_pkt_kill_in_sw += 1
+        end
         motif_decay = Dict{Int, NamedTuple{(:n_seen, :N_tot_ch, :E_max, :ev, :tax_dict), Tuple{Int, Int, Float64, Float64, Float64}}}()
         # Initialize carried-over motifs at f=1 (E_hat = E_cur) under the same unified in-sweep rule
         for (mid_c, m_c) in motifs
@@ -579,7 +712,7 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
                     else
                         f = clamp(Float64(n_s_new) / Float64(md.N_tot_ch), 0.0, 1.0)
                         E_hat = md.E_max <= 1.0 ? Float64(E_cur) : Float64(E_cur) + (1.0 - f) * Float64(E_cur) / (1.0 / (md.E_max - 1.0) + f)
-                        if md.ev - Float64(E_cur) * (md.tax_dict / E_hat) < 0.0
+                        if rand(rng) < sigmoid(-(md.ev - Float64(E_cur) * (md.tax_dict / E_hat)))
                             push!(to_kill, mid_d)
                         end
                     end
@@ -815,6 +948,7 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
                 tau_c = best_new_occ.tau
                 occ_new = PureOccurrence(eid, best_new_occ.mid, tau_c, model.R_max, length(m.packets))
                 occurrences[eid] = occ_new
+                push!(checked_occ, eid)
                 mo_ins = motif_occs_tau[best_new_occ.mid]
                 insert!(mo_ins, searchsortedfirst(mo_ins, (tau_c, eid)), (tau_c, eid))
                 insert!(all_occs_tau, searchsortedfirst(all_occs_tau, (tau_c, eid)), (tau_c, eid))
@@ -892,6 +1026,7 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
                     end
                 end
                 refresh_S_from!(S, ds.t, lam_pool, first_idx)
+                push!(checked_pkt, (mid_p, new_p))
                 if haskey(motif_decay, mid_p)
                     md_p = motif_decay[mid_p]
                     motif_decay[mid_p] = (n_seen=md_p.n_seen, N_tot_ch=md_p.N_tot_ch, E_max=md_p.E_max, ev=md_p.ev + best_new_pkt.dlp, tax_dict=md_p.tax_dict)
@@ -937,6 +1072,7 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
                         eid = next_eid; next_eid += 1
                         occ0 = PureOccurrence(eid, mid, cand.tau, model.R_max, length(cand.motif.packets))
                         occurrences[eid] = occ0
+                        push!(checked_occ, eid)
                         motif_occs_tau[mid] = [(cand.tau, eid)]
                         max_abs_delta = max(max_abs_delta, abs(cand.motif.delta_left), abs(cand.motif.delta_right))
                         insert!(all_occs_tau, searchsortedfirst(all_occs_tau, (cand.tau, eid)), (cand.tau, eid))
@@ -964,6 +1100,7 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
                             end
                         end
                         motif_stats[mid] = st0
+                        for qp in 1:np0; push!(checked_pkt, (mid, qp)); end
                         motif_decay[mid] = (n_seen=0, N_tot_ch=cand.N_tot_ch, E_max=cand.E_max, ev=cand.ev_birth, tax_dict=cand.tax_dict)
                         add_occ_to_rates!(occ0, cand.motif; sign=1.0)
                         n_m_birth += 1
@@ -972,8 +1109,88 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
             end
 
             # Restore old_occ into lam_all/lam_pool if it was unmasked and NOT replaced
+            # (or stochastically kill it once per sweep via sigmoid(-old_dlp))
             if unmasked_old && old_occ !== nothing && old_m !== nothing
-                add_occ_to_rates!(old_occ, old_m; sign=1.0, refresh=false)
+                if !(old_eid in checked_occ)
+                    push!(checked_occ, old_eid)
+                    if rand(rng) < sigmoid(-old_dlp)
+                        release_old_occ!(old_eid; ev_drop=old_dlp)
+                        refresh_S_from!(S, ds.t, lam_pool, max(1, searchsortedfirst(ds.t, old_occ.tau + old_m.delta_left)))
+                        unmasked_old = false
+                        n_occ_kill_in_sw += 1
+                    end
+                end
+                unmasked_old && add_occ_to_rates!(old_occ, old_m; sign=1.0, refresh=false)
+                # Once-per-sweep stochastic live packet check (exact mirror of Move 4)
+                if unmasked_old && haskey(motifs, old_mid)
+                    p_cur = assign[s_idx].packet_idx
+                    if assign[s_idx].event_id == old_eid && p_cur >= 1 && p_cur <= length(motifs[old_mid].packets) && !((old_mid, p_cur) in checked_pkt)
+                        push!(checked_pkt, (old_mid, p_cur))
+                        dlp_pk = score_packet_against_lam(old_mid, p_cur)
+                        if isfinite(dlp_pk) && rand(rng) < sigmoid(-dlp_pk)
+                            drop_packet_in_sweep!(old_mid, p_cur; ev_drop=dlp_pk)
+                        end
+                    end
+                end
+            end
+        end
+
+        # Mop-up for any occurrence not yet checked this sweep, using the EXACT same score_occ_against_lam + sigmoid(-dlp)
+        n_end_occ_kill = 0
+        for (eid_u, occ_u) in collect(occurrences)
+            eid_u in checked_occ && continue
+            push!(checked_occ, eid_u)
+            if !haskey(motifs, occ_u.motif)
+                release_old_occ!(eid_u)
+                n_end_occ_kill += 1
+                continue
+            end
+            m_u = motifs[occ_u.motif]
+            add_occ_to_rates!(occ_u, m_u; sign=-1.0, refresh=false)
+            dlp_u = score_occ_against_lam(occ_u.tau, occ_u.amplitude, m_u, length(get(motif_occs_tau, occ_u.motif, Tuple{Float64, Int}[])))
+            !isfinite(dlp_u) && (dlp_u = -1e6)
+            if rand(rng) < sigmoid(-dlp_u)
+                release_old_occ!(eid_u; ev_drop=dlp_u)
+                n_end_occ_kill += 1
+            else
+                add_occ_to_rates!(occ_u, m_u; sign=1.0, refresh=false)
+            end
+        end
+
+        # Mop-up for any packet not yet checked this sweep, using the EXACT same score_packet_against_lam + sigmoid(-dlp)
+        n_end_pkt_kill = 0
+        for mid_p in collect(keys(motifs))
+            haskey(motifs, mid_p) || continue
+            p_idx = length(motifs[mid_p].packets)
+            while p_idx >= 1 && haskey(motifs, mid_p) && length(motifs[mid_p].packets) > 2
+                if !((mid_p, p_idx) in checked_pkt)
+                    push!(checked_pkt, (mid_p, p_idx))
+                    dlp_pk = score_packet_against_lam(mid_p, p_idx)
+                    if isfinite(dlp_pk) && rand(rng) < sigmoid(-dlp_pk)
+                        drop_packet_in_sweep!(mid_p, p_idx; ev_drop=dlp_pk)
+                        n_end_pkt_kill += 1
+                    end
+                end
+                p_idx -= 1
+            end
+        end
+
+        # Finalize any newborn motif still at f < 1 using the EXACT same sigmoid(-e_net) at f = 1 (E_hat = E_cur)
+        n_end_mot_kill = 0
+        for mid_f in collect(keys(motifs))
+            E_f = length(get(motif_occs_tau, mid_f, Tuple{Float64, Int}[]))
+            if E_f == 0
+                kill_motif_in_sweep!(mid_f)
+                n_end_mot_kill += 1
+                continue
+            end
+            haskey(motif_decay, mid_f) || continue
+            md_f = motif_decay[mid_f]
+            if md_f.n_seen < md_f.N_tot_ch
+                if rand(rng) < sigmoid(-(md_f.ev - md_f.tax_dict))
+                    kill_motif_in_sweep!(mid_f)
+                    n_end_mot_kill += 1
+                end
             end
         end
 
@@ -1012,38 +1229,12 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
             PurePacketPPSeq.update_motif_bounds!(m; bg_rates=bg_rates)
         end
 
-        # Soft-stochastic pruning: packets -> occurrences -> motifs
-        for (mid, m) in motifs
-            ol = [o for o in values(occurrences) if o.motif == mid]
-            isempty(ol) && continue
-            occ_dens_p = Float64(length(occurrences)) / max(ds.T_total, 1e-6)
-            dropped = PurePacketPPSeq.prune_dead_packets!(
-                m, ol, bg_rates, N_ch;
-                spike_t=ds.t, spike_chan=ds.neuron, assign=assign,
-                ou_ctx=ou_ctx, active_mask=model.ard_state.active_mask,
-                counts_bg=model.counts_bg, occ_density=occ_dens_p, rng=rng
-            )
-            if !isempty(dropped)
-                PurePacketPPSeq.update_motif_bounds!(m; bg_rates=bg_rates)
-                max_abs_delta = max(max_abs_delta, abs(m.delta_left), abs(m.delta_right))
-            end
-        end
-        PurePacketPPSeq.prune_dead_occurrences!(
-            occurrences, motifs, ds.t, assign, bg_rates, ds.T_total, model.ard_state.active_mask;
-            chan_to_spikes=ds.chan_to_spikes, counts_bg=model.counts_bg, ou_ctx=ou_ctx, rng=rng
-        )
-        PurePacketPPSeq.prune_dead_motifs!(
-            motifs, occurrences;
-            spike_t=ds.t, spike_neuron=ds.neuron, assign=assign, bg_rates=bg_rates,
-            T_total=ds.T_total, counts_bg=model.counts_bg, ou_ctx=ou_ctx,
-            active_mask=model.ard_state.active_mask, rng=rng
-        )
-
         # Background update (log-mean-exp normalized local 200-spike rate)
         PurePacketPPSeq.update_local_200spk_bg!(ou_ctx, bg_rates, assign, ds.t, ds.neuron, ds.T_total)
         n_fg = count(a -> a.event_id > 0, assign)
-        println(@sprintf("[sw=%2d] K_hat=%5.0f (S*=%.2f) | tried_m=%3d (asgn=%2d) +m=%2d -m=%2d +o=%3d +p=%2d sw=%2d | live: M=%2d E=%3d fg=%4d (%.2f%%) | %.2f s",
-            sw, ex.K_hat, isfinite(ex.S_star) ? ex.S_star : 0.0, n_tried_m, n_tried_m_asgn, n_m_birth, n_killed_in_sw, n_o_birth, n_p_birth, n_swaps,
+        println(@sprintf("[sw=%2d] K_hat=%5.0f (S*=%.2f) | +m=%3d -m=%3d +o=%2d -o=%2d +p=%2d -p=%2d sw=%2d | end(-p=%d -o=%d -m=%d) | live: M=%2d E=%3d fg=%4d (%.2f%%) | %.2f s",
+            sw, ex.K_hat, isfinite(ex.S_star) ? ex.S_star : 0.0, n_m_birth, n_killed_in_sw, n_o_birth, n_occ_kill_in_sw, n_p_birth, n_pkt_kill_in_sw, n_swaps,
+            n_end_pkt_kill, n_end_occ_kill, n_end_mot_kill,
             length(motifs), length(occurrences), n_fg, 100.0*n_fg/N_spk, time() - t0_sw)); flush(stdout)
     end
 
