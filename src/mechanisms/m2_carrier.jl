@@ -183,14 +183,15 @@ function resample_occurrence_onset!(
         mu_tau = potential / tot_prec
         min_valid_tau = isfinite(T_max) ? max(0.0, -m.delta_left) : 0.0
         max_valid_tau = isfinite(T_max) ? max(min_valid_tau, T_max - m.delta_right) : Inf
-        occ.tau = clamp(mu_tau + randn(rng) / sqrt(tot_prec), min_valid_tau, max_valid_tau)
+        occ.tau = clamp(mu_tau, min_valid_tau, max_valid_tau)
     end
 end
 
 """
-    calc_marginal_log_evidence(m, counts, members, tau, u, spike_t, assign, bg_rates, active_mask; alpha_c=10.0, beta_c=10.0)
+    calc_marginal_log_evidence(m, counts, members, tau, u, spike_t, assign, bg_rates, active_mask; ou_ctx=nothing)
 
-Evaluates the exact Marginal Negative Binomial log-evidence Delta ln M(e) integrating out c_e ~ Gamma(alpha_c, beta_c).
+Evaluates the prior-free profile log-likelihood ratio for an occurrence at its MLE amplitude c_e.
+The parameter cost for fitting (tau_e, c_e) is charged via compute_occurrence_slot_tax (ln(N_e) = 0.5 ln(N_e) + 0.5 ln(N_e)).
 """
 function calc_marginal_log_evidence(
     m::PurePacketMotif,
@@ -202,19 +203,16 @@ function calc_marginal_log_evidence(
     assign::Vector{SpikeAssignment},
     bg_rates::Vector{Float64},
     active_mask::BitVector;
-    alpha_c::Float64=10.0,
-    beta_c::Float64=10.0,
     ou_ctx::Union{Nothing, ContinuousOUContext}=nothing
 )
     P = length(m.packets)
     P == 0 && return -Inf
     A_m = sum(p.mass for p in m.packets; init=0.0)
     N_e = sum(counts; init=0)
+    (N_e == 0 || A_m <= 0.0) && return 0.0
 
-    prior_deficit = alpha_c * log(beta_c / (beta_c + A_m))
-    N_e == 0 && return prior_deficit
-
-    kernel_sum = 0.0
+    ratios = Float64[]
+    sizehint!(ratios, length(members))
     for spk_idx in members
         p = assign[spk_idx].packet_idx
         (p <= 0 || p > P) && continue
@@ -236,14 +234,24 @@ function calc_marginal_log_evidence(
 
         dt = spike_t[spk_idx] - (tau + pkt.mu + pred_s)
         N_i = exp(-0.5 * (dt * dt) / sig2) / (sqrt(2π) * sig)
-        ratio = (pkt.mass * N_i) / lam0
-        kernel_sum += log(max(ratio, 1e-12))
+        push!(ratios, (pkt.mass * N_i) / lam0)
     end
+    isempty(ratios) && return 0.0
 
-    gamma_ratio = loggamma(alpha_c + Float64(N_e)) - loggamma(alpha_c)
-    scale_term = - Float64(N_e) * log(beta_c + A_m)
-
-    return kernel_sum + gamma_ratio + scale_term + prior_deficit
+    c_e = clamp(Float64(length(ratios)) / A_m, 0.05, 20.0)
+    for _ in 1:2
+        s_w = 0.0
+        @inbounds for r in ratios
+            cr = c_e * r
+            s_w += cr / (1.0 + cr)
+        end
+        c_e = max(1e-6, s_w / A_m)
+    end
+    llr = -c_e * A_m
+    @inbounds for r in ratios
+        llr += log(1.0 + c_e * r)
+    end
+    return llr
 end
 
 """
@@ -330,6 +338,7 @@ function prune_dead_occurrences!(
     beta_m::Float64=1.0,
     gamma_m::Float64=100.0,
     ou_ctx::Union{Nothing, ContinuousOUContext}=nothing,
+    pruned_occ_deficits::Union{Nothing, Dict{Int, Float64}}=nothing,
     rng::AbstractRNG=Random.default_rng()
 )
     pruned_eids = Int[]
@@ -362,7 +371,7 @@ function prune_dead_occurrences!(
         delta_ln_M = calc_marginal_log_evidence(
             m, occ.counts, occ.members, occ.tau, occ.u,
             spike_t, assign, bg_rates, active_mask;
-            alpha_c=alpha_c, beta_c=beta_c, ou_ctx=ou_ctx
+            ou_ctx=ou_ctx
         )
 
         # 2. Reference state: temporarily release member spikes back to background (D_bg ∪ S_e)
@@ -379,7 +388,7 @@ function prune_dead_occurrences!(
 
         # Symmetric Scale n=1 Sequence Boundary: Occurrences must span >= 2 distinct packets
         n_active_pkts = count(c -> c > 0, occ.counts)
-        if n_active_pkts < 2
+        if n_active_pkts < 1 || sum(occ.counts) < 2
             push!(pruned_eids, eid)
             motif_occ_counts[occ.motif] -= 1
             continue
@@ -444,13 +453,18 @@ function prune_dead_occurrences!(
         T_eff_m = compute_effective_motif_duration(ou_ctx, occ.motif, tau_min, tau_max)
 
         E_m = get(motif_occ_counts, occ.motif, 1)
-        ratio_E = Float64(E_m) / max(alpha_m + Float64(E_m) - 1.0, 1e-12)
-        ln_R_death = -delta_ln_M - y_m + log((beta_m + T_eff_m) * ratio_E * q_birth)
+        delta_tau = compute_motif_timing_resolution(m.packets)
+        M_slots = max(Float64(E_m), T_eff_m / max(delta_tau, 1e-6))
+        tax_occ = compute_occurrence_slot_tax(M_slots, max(0, E_m - 1), length(occ.members))
+        ln_R_death = -delta_ln_M - y_m + tax_occ
 
-        if log(rand(rng)) < min(0.0, ln_R_death)
+        if ln_R_death > 0.0 && rand(rng) < (1.0 - exp(-ln_R_death))
             # Stochastic acceptance of death: keep spikes released
             push!(pruned_eids, eid)
             motif_occ_counts[occ.motif] -= 1
+            if pruned_occ_deficits !== nothing
+                pruned_occ_deficits[occ.motif] = max(get(pruned_occ_deficits, occ.motif, 0.0), max(0.0, ln_R_death))
+            end
         else
             # Rejected death: restore original spike assignments
             for (s, orig_a) in orig_assigns
@@ -528,394 +542,372 @@ function detect_and_birth_occurrences!(
     bg_indices::Union{Nothing, Vector{Vector{Int}}}=nothing,
     active_mask::Union{Nothing, BitVector}=nothing,
     ou_ctx::Union{Nothing, ContinuousOUContext}=nothing,
+    pruned_occ_deficits::Union{Nothing, Dict{Int, Float64}}=nothing,
     rng::AbstractRNG=Random.default_rng()
 )
     next_eid = isempty(occurrences) ? 1 : (maximum(keys(occurrences)) + 1)
-    intra_sweep_exclusion = Tuple{Int, Float64}[]
     n_birthed = 0
     n_overwritten = 0
     act_mask = active_mask !== nothing ? active_mask : trues(R_max)
-
+    curr_R = length(act_mask)
     N_channels = length(chan_to_spikes)
-
-    times_bg = bg_times !== nothing ? bg_times : [Float64[] for _ in 1:N_channels]
-    indices_bg = bg_indices !== nothing ? bg_indices : [Int[] for _ in 1:N_channels]
-
-    for c in 1:N_channels
-        empty!(times_bg[c])
-        empty!(indices_bg[c])
-        spks = chan_to_spikes[c]
-        sizehint!(times_bg[c], length(spks))
-        sizehint!(indices_bg[c], length(spks))
-        @inbounds for s in spks
-            if assign[s].event_id == 0
-                push!(times_bg[c], spike_t[s])
-                push!(indices_bg[c], s)
-            end
-        end
-    end
-
-    cand_spk_indices = Int[]
-    cand_pkt_indices = Int[]
-    cand_lr = Float64[]
-    sizehint!(cand_spk_indices, 256)
-    sizehint!(cand_pkt_indices, 256)
-    sizehint!(cand_lr, 256)
 
     for (mid, m) in motifs
         P = length(m.packets)
         P < 2 && continue
-        W_eff = max(m.delta_right - m.delta_left, 0.05)
+        A_m = sum(p.mass for p in m.packets; init=0.0)
+        A_m <= 0.0 && continue
+
         tau_min = max(0.0, -m.delta_left)
         tau_max = max(tau_min, T_max - m.delta_right)
-        T_span = max(tau_max - tau_min, 1e-6)
-        total_mass = sum(p.mass for p in m.packets; init=0.0)
-        A_m = total_mass
-        null_mass = A_m * T_span
-        E_m = count(occ -> occ.motif == mid, values(occurrences))
-        sig_min = minimum(sqrt(p.var) for p in m.packets)
+        tau_max <= tau_min && continue
 
-        prior_deficit = alpha_c * log(beta_c / (beta_c + total_mass))
-        N_min = 2
-
-        W_mp = zeros(Float64, P)
-        sum_snr = 0.0
-        for p in 1:P
-            pkt = m.packets[p]
-            k = pkt.channel
-            lam0 = max(bg_rates[k], 1e-12)
-            N_bg_k = length(times_bg[k])
-            W_mp[p] = (pkt.mass / lam0) * N_bg_k
-            sum_snr += (pkt.mass * pkt.mass) / lam0
-        end
-        W_m = sum(W_mp)
-        (W_m <= 0.0 || sum_snr <= 0.0) && continue
-
-        cum_W = cumsum(W_mp)
-        denom_q = W_m + null_mass
-        eps_m = denom_q > 0.0 ? (null_mass / denom_q) : 1.0
-
-        p_hit_1 = sum_snr / W_m
-        L_m_star = max(ceil(Int, log(1.0 / alpha_stopping) / p_hit_1), 100)
-        refract_dist = max(m.delta_right - m.delta_left, 2.0 * 0.015)
+        delta_tau = compute_motif_timing_resolution(m.packets)
+        sigma_bar = delta_tau / sqrt(2π)
+        step_tau = 0.5 * sigma_bar
+        sig_max = maximum(sqrt(p.var) for p in m.packets)
+        win_r = 3.5 * sig_max
+        T_eff_m = compute_effective_motif_duration(ou_ctx, mid, tau_min, tau_max)
+        M_slots = max(1.0, T_eff_m / max(delta_tau, 1e-6))
 
         mid_occs = [occ for occ in values(occurrences) if occ.motif == mid]
         sort!(mid_occs, by=occ -> occ.tau)
         mid_taus = [occ.tau for occ in mid_occs]
+        E_m = length(mid_occs)
 
-        for step_prop in 1:L_m_star
-            if rand(rng) < eps_m
-                tau_star = rand(rng) * (tau_max - tau_min) + tau_min
-            else
-                u_draw = rand(rng) * W_m
-                p_star = clamp(searchsortedfirst(cum_W, u_draw), 1, P)
-                pkt_star = m.packets[p_star]
-                k_star = pkt_star.channel
-                N_bg_star = length(times_bg[k_star])
-                if N_bg_star == 0
-                    continue
-                end
+        active_chans = [c for c in 1:N_channels if !isempty(m.chan_to_packets[c]) && !isempty(chan_to_spikes[c])]
+        isempty(active_chans) && continue
 
-                i_star = rand(rng, 1:N_bg_star)
-                t_spk = times_bg[k_star][i_star]
-                sig_p_star = sqrt(pkt_star.var)
-                tau_seed = t_spk - pkt_star.mu + sig_p_star * randn(rng)
-
-                if (tau_seed < tau_min || tau_seed > tau_max)
-                    continue
-                end
-                tau_star = tau_seed
-            end
-
-            is_excluded = false
-            for (ex_m, ex_tau) in intra_sweep_exclusion
-                if ex_m == mid && abs(tau_star - ex_tau) < refract_dist
-                    is_excluded = true
-                    break
-                end
-            end
-            if is_excluded
-                continue
-            end
-
-            q_sum = 0.0
-            empty!(cand_spk_indices)
-            empty!(cand_pkt_indices)
-            empty!(cand_lr)
-
-            for p in 1:P
-                pkt = m.packets[p]
-                c = pkt.channel
-                spk_times_c = times_bg[c]
-                isempty(spk_times_c) && continue
-
-                sig2 = pkt.var
-                sig = sqrt(sig2)
-                t_pred = tau_star + pkt.mu
-                lam0 = if ou_ctx !== nothing
-                    max(exp(evaluate_background_log_intensity(ou_ctx, bg_rates, c, t_pred)), 1e-12)
+        # Precompute live explained rate lam_curr = lam_bg + sum_{existing occs} lam_occ on motif channels
+        chan_lam = Vector{Vector{Float64}}(undef, length(active_chans))
+        for (ci, c) in enumerate(active_chans)
+            spks_c = chan_to_spikes[c]
+            lams = Vector{Float64}(undef, length(spks_c))
+            @inbounds for i in eachindex(spks_c)
+                s = spks_c[i]
+                lams[i] = if ou_ctx !== nothing
+                    max(exp(evaluate_background_log_intensity(ou_ctx, bg_rates, c, spike_t[s])), 1e-12)
                 else
                     max(bg_rates[c], 1e-12)
                 end
-                w_p = pkt.mass / lam0
-                t_lo = t_pred - 4.0 * sig
-                t_hi = t_pred + 4.0 * sig
-
-                j_lo = searchsortedfirst(spk_times_c, t_lo)
-                j_hi = searchsortedlast(spk_times_c, t_hi)
-                j_lo > j_hi && continue
-
-                inv_2sig2 = 0.5 / sig2
-                norm_const = 1.0 / (sqrt(2pi) * sig)
-
-                for j in j_lo:j_hi
-                    t_j = spk_times_c[j]
-                    dt = t_j - t_pred
-                    N_j = exp(-dt * dt * inv_2sig2) * norm_const
-                    q_sum += w_p * N_j
-
-                    if abs(dt) <= 3.0 * sig
-                        ratio = w_p * N_j
-                        if ratio > 1.0
-                            s_orig = indices_bg[c][j]
-                            lr = log(ratio)
-                            pos = findfirst(==(s_orig), cand_spk_indices)
-                            if pos === nothing
-                                push!(cand_spk_indices, s_orig)
-                                push!(cand_pkt_indices, p)
-                                push!(cand_lr, lr)
-                            elseif lr > cand_lr[pos]
-                                cand_pkt_indices[pos] = p
-                                cand_lr[pos] = lr
-                            end
-                        end
-                    end
-                end
             end
-
-            N_cand = length(cand_spk_indices)
-            n_active_pkts = length(unique(cand_pkt_indices))
-            if N_cand < N_min || n_active_pkts < 2
-                continue
-            end
-
-            ws = get_kinematic_workspace()
-            K = 0
-            for r in 1:length(act_mask)
-                if act_mask[r]
-                    K += 1
-                    ws.act[K] = r
-                end
-            end
-            curr_R = length(act_mask)
-            u_star_vec = view(ws.u, 1:curr_R)
-            fill!(u_star_vec, 0.0)
-
-            kernel_sum = sum(cand_lr)
-            if K > 0 && N_cand >= 2
-                A_mat = view(ws.A, 1:K, 1:K)
-                b_vec = view(ws.b, 1:K)
-                u_sub = view(ws.z, 1:K)
-                fill!(A_mat, 0.0)
-                fill!(b_vec, 0.0)
-                for r in 1:K
-                    A_mat[r, r] = 1.0
-                end
-                for k_idx in 1:N_cand
-                    s = cand_spk_indices[k_idx]
-                    p = cand_pkt_indices[k_idx]
-                    pkt = m.packets[p]
-                    kap = 1.0 / pkt.var
-                    y = spike_t[s] - (tau_star + pkt.mu)
-                    for r1 in 1:K
-                        wr1 = m.W[ws.act[r1], p]
-                        b_vec[r1] += kap * wr1 * y
-                        for r2 in 1:K
-                            A_mat[r1, r2] += kap * wr1 * m.W[ws.act[r2], p]
-                        end
-                    end
-                end
-                C = cholesky!(Hermitian(A_mat))
-                ldiv!(u_sub, C, b_vec)
-
-                kernel_sum_warped = 0.0
-                for k_idx in 1:N_cand
-                    s = cand_spk_indices[k_idx]
-                    p = cand_pkt_indices[k_idx]
-                    c = spike_chan[s]
+            spk_view = view(spike_t, spks_c)
+            for occ in mid_occs
+                for p in m.chan_to_packets[c]
                     pkt = m.packets[p]
                     sig2 = pkt.var
                     sig = sqrt(sig2)
-                    lam_s = if ou_ctx !== nothing
-                        max(exp(evaluate_background_log_intensity(ou_ctx, bg_rates, c, spike_t[s])), 1e-12)
-                    else
-                        max(bg_rates[c], 1e-12)
-                    end
                     pred_s = 0.0
-                    for r in 1:K
-                        pred_s += m.W[ws.act[r], p] * u_sub[r]
+                    @inbounds for r in 1:min(size(m.W, 1), length(occ.u), curr_R)
+                        act_mask[r] && (pred_s += m.W[r, p] * occ.u[r])
                     end
-                    dt_warp = spike_t[s] - (tau_star + pkt.mu + pred_s)
-                    N_j = exp(-0.5 * (dt_warp * dt_warp) / sig2) / (sqrt(2pi) * sig)
-                    ratio = (pkt.mass * N_j) / lam_s
-                    kernel_sum_warped += log(max(ratio, 1e-12))
-                end
-                if kernel_sum_warped > kernel_sum
-                    kernel_sum = kernel_sum_warped
-                    for r in 1:K
-                        u_star_vec[ws.act[r]] = u_sub[r]
+                    t_pred = occ.tau + pkt.mu + pred_s
+                    i_lo = searchsortedfirst(spk_view, t_pred - 4.0 * sig)
+                    i_hi = searchsortedlast(spk_view, t_pred + 4.0 * sig)
+                    coef = occ.amplitude * pkt.mass / (sqrt(2π) * sig)
+                    @inbounds for i in i_lo:i_hi
+                        dt = spike_t[spks_c[i]] - t_pred
+                        lams[i] += coef * exp(-0.5 * (dt * dt) / sig2)
                     end
                 end
             end
+            chan_lam[ci] = lams
+        end
 
-            gamma_ratio = loggamma(alpha_c + Float64(N_cand)) - loggamma(alpha_c)
-            scale_term = - Float64(N_cand) * log(beta_c + total_mass)
-            delta_ln_M_star = kernel_sum + gamma_ratio + scale_term + prior_deficit
+        # Full explained rate across ALL motifs (used strictly for CUSUM step reset, not eval_tau)
+        chan_lam_all = [copy(l) for l in chan_lam]
+        for occ in values(occurrences)
+            occ.motif == mid && continue
+            haskey(motifs, occ.motif) || continue
+            m_other = motifs[occ.motif]
+            for (ci, c) in enumerate(active_chans)
+                isempty(m_other.chan_to_packets[c]) && continue
+                spks_c = chan_to_spikes[c]
+                spk_view = view(spike_t, spks_c)
+                lams_all = chan_lam_all[ci]
+                for p_o in m_other.chan_to_packets[c]
+                    pkt = m_other.packets[p_o]
+                    sig2 = pkt.var
+                    sig = sqrt(sig2)
+                    pred_s = 0.0
+                    @inbounds for r in 1:min(size(m_other.W, 1), length(occ.u), curr_R)
+                        act_mask[r] && (pred_s += m_other.W[r, p_o] * occ.u[r])
+                    end
+                    t_pred = occ.tau + pkt.mu + pred_s
+                    i_lo = searchsortedfirst(spk_view, t_pred - 4.0 * sig)
+                    i_hi = searchsortedlast(spk_view, t_pred + 4.0 * sig)
+                    coef = occ.amplitude * pkt.mass / (sqrt(2π) * sig)
+                    @inbounds for i in i_lo:i_hi
+                        dt = spike_t[spks_c[i]] - t_pred
+                        lams_all[i] += coef * exp(-0.5 * (dt * dt) / sig2)
+                    end
+                end
+            end
+        end
 
-            q_birth = (q_sum + A_m) / max(denom_q, 1e-12)
-            y_m = evaluate_motif_log_intensity(ou_ctx, mid, tau_star)
-            T_eff_m = compute_effective_motif_duration(ou_ctx, mid, tau_min, tau_max)
+        # Collect shifted votes tau_vote = t_s - mu_p
+        vote_tau = Float64[]
+        vote_spk = Int[]
+        vote_ci  = Int[]
+        vote_pos = Int[]
+        for (ci, c) in enumerate(active_chans)
+            spks_c = chan_to_spikes[c]
+            for p in m.chan_to_packets[c]
+                pkt = m.packets[p]
+                @inbounds for i in eachindex(spks_c)
+                    s = spks_c[i]
+                    t_v = spike_t[s] - pkt.mu
+                    (t_v < tau_min || t_v > tau_max) && continue
+                    push!(vote_tau, t_v)
+                    push!(vote_spk, s)
+                    push!(vote_ci, ci)
+                    push!(vote_pos, i)
+                end
+            end
+        end
+        length(vote_tau) < 2 && continue
 
-            # Forward jump: E_m -> E_m + 1
-            ratio_E = (Float64(E_m) + 1.0) / (alpha_m + Float64(E_m))
-            ln_R = delta_ln_M_star + y_m - log((beta_m + T_eff_m) * ratio_E * q_birth)
+        perm = sortperm(vote_tau)
+        v_tau = vote_tau[perm]
+        v_spk = vote_spk[perm]
+        v_ci  = vote_ci[perm]
+        v_pos = vote_pos[perm]
+        N_votes = length(v_tau)
 
+        # Shared multi-packet evaluator at tau_cand (O(1) stamp deduplication)
+        seen_spk = Int[]
+        r_buf    = Float64[]
+        best_p_buf = Int[]
+        seen_stamp = zeros(Int, length(spike_t))
+        pkt_stamp  = zeros(Int, P)
+        stamp_id   = 0
+
+        function eval_tau(tau_cand::Float64, il::Int=0, ir::Int=-1)
+            empty!(seen_spk); empty!(r_buf); empty!(best_p_buf)
+            stamp_id += 1
+            n_used_pkts = 0
+            if il <= 0
+                il = searchsortedfirst(v_tau, tau_cand - win_r)
+                ir = searchsortedlast(v_tau, tau_cand + win_r)
+            end
+            @inbounds for idx in il:ir
+                s = v_spk[idx]
+                seen_stamp[s] == stamp_id && continue
+                ci = v_ci[idx]
+                pos = v_pos[idx]
+                c = active_chans[ci]
+                t_s = spike_t[s]
+                lam_new = 0.0
+                best_p = 0
+                best_p_val = 0.0
+                for p in m.chan_to_packets[c]
+                    pkt = m.packets[p]
+                    dt = t_s - (tau_cand + pkt.mu)
+                    sig2 = pkt.var
+                    abs(dt) <= 3.5 * sqrt(sig2) || continue
+                    val = pkt.mass * exp(-0.5 * (dt * dt) / sig2) / (sqrt(2π) * sqrt(sig2))
+                    lam_new += val
+                    if val > best_p_val
+                        best_p_val = val
+                        best_p = p
+                    end
+                end
+                if lam_new > 0.0
+                    seen_stamp[s] = stamp_id
+                    push!(seen_spk, s)
+                    push!(r_buf, lam_new / chan_lam[ci][pos])
+                    push!(best_p_buf, best_p)
+                    if pkt_stamp[best_p] != stamp_id
+                        pkt_stamp[best_p] = stamp_id
+                        n_used_pkts += 1
+                    end
+                end
+            end
+            n_spk = length(r_buf)
+            (n_spk < 2 || n_used_pkts < 1) && return (-Inf, 0.0, 0)
+            c_e = clamp(Float64(n_spk) / A_m, 0.05, 20.0)
+            for _ in 1:2
+                s_w = 0.0
+                @inbounds for r in r_buf
+                    cr = c_e * r
+                    s_w += cr / (1.0 + cr)
+                end
+                c_e = max(1e-6, s_w / A_m)
+            end
+            llr = -c_e * A_m + evaluate_motif_log_intensity(ou_ctx, mid, tau_cand)
+            @inbounds for r in r_buf
+                llr += log(1.0 + c_e * r)
+            end
+            return (llr, c_e, n_spk)
+        end
+
+        # Grid-free CUSUM scan with growth-stop reset (en < pexc) + continuous tau refinement
+        min_tax = compute_occurrence_slot_tax(max(Float64(E_m + 1), M_slots), E_m, 2)
+        lam_tot = sum(max(bg_rates[c], 1e-12) * length(m.chan_to_packets[c]) for c in active_chans; init=0.0)
+        peaks = NamedTuple{(:llr, :tau), Tuple{Float64, Float64}}[]
+
+        @inline function eval_cusum_excursion(a0::Int, a1::Int)
+            (a1 - a0 + 1) < 2 && return
+            tau_c = clamp(median(view(v_tau, a0:a1)), tau_min, tau_max)
+            for _ in 1:3
+                il_r = searchsortedfirst(v_tau, tau_c - win_r)
+                ir_r = searchsortedlast(v_tau, tau_c + win_r)
+                il_r > ir_r && break
+                sw = 0.0; swt = 0.0
+                @inbounds for idx in il_r:ir_r
+                    c = active_chans[v_ci[idx]]
+                    lam_bg = chan_lam[v_ci[idx]][v_pos[idx]]
+                    t_s = spike_t[v_spk[idx]]
+                    for p in m.chan_to_packets[c]
+                        pkt = m.packets[p]
+                        dt = (t_s - tau_c) - pkt.mu
+                        abs(dt) <= 3.5 * sqrt(pkt.var) || continue
+                        b = pkt.mass * exp(-0.5 * (dt * dt) / pkt.var) / (sqrt(2π) * sqrt(pkt.var))
+                        w = (b / (lam_bg + b)) / pkt.var
+                        sw += w; swt += w * (t_s - pkt.mu)
+                    end
+                end
+                sw <= 1e-9 && break
+                tau_c = clamp(swt / sw, tau_min, tau_max)
+            end
+            llr, _, _ = eval_tau(tau_c)
+            if llr > min_tax
+                if !isempty(peaks) && abs(tau_c - peaks[end].tau) < delta_tau
+                    if llr > peaks[end].llr
+                        peaks[end] = (llr=llr, tau=tau_c)
+                    end
+                else
+                    push!(peaks, (llr=llr, tau=tau_c))
+                end
+            end
+        end
+
+        exc = 1.0; i0 = 1; pexc = 1.0; pi1 = 1
+        @inline vote_lam(idx::Int) = max(lam_tot, Float64(P) * chan_lam_all[v_ci[idx]][v_pos[idx]])
+        @inbounds for i in 2:N_votes
+            eg = 0.5 * (vote_lam(i - 1) + vote_lam(i)) * (v_tau[i] - v_tau[i - 1])
+            en = exc + 1.0 - eg
+            if en < pexc
+                eval_cusum_excursion(i0, pi1)
+                exc = 1.0; i0 = i; pexc = 1.0; pi1 = i
+            else
+                exc = en
+                if exc > pexc
+                    pexc = exc; pi1 = i
+                end
+            end
+        end
+        eval_cusum_excursion(i0, pi1)
+
+        sort!(peaks, by=pk -> pk.llr, rev=true)
+        overwrite_dist = max(delta_tau, m.delta_right - m.delta_left)
+        all_occs = sort!(collect(values(occurrences)), by=o -> o.tau)
+        all_taus = Float64[o.tau for o in all_occs]
+        m_chan_set = Set(p.channel for p in m.packets)
+
+        for pk in peaks
+            tau_star = pk.tau
+
+            # Check existing occurrences across ALL motifs within overwrite_dist sharing channels
             incumbent_eid = 0
             min_dist = Inf
-            if !isempty(mid_taus)
-                idx = searchsortedfirst(mid_taus, tau_star)
-                k = idx
-                while k <= length(mid_taus) && (mid_taus[k] - tau_star) < refract_dist
-                    dist = mid_taus[k] - tau_star
-                    if dist < min_dist
-                        min_dist = dist
-                        incumbent_eid = mid_occs[k].id
+            if !isempty(all_taus)
+                idx_s = searchsortedfirst(all_taus, tau_star)
+                for k_range in (idx_s:length(all_taus), (idx_s - 1):-1:1)
+                    for k in k_range
+                        dist = abs(all_taus[k] - tau_star)
+                        dist >= overwrite_dist && break
+                        occ_k = all_occs[k]
+                        if occ_k.motif != mid && haskey(motifs, occ_k.motif)
+                            shares_chan = any(p -> p.channel in m_chan_set, motifs[occ_k.motif].packets)
+                            !shares_chan && continue
+                        end
+                        if dist < min_dist
+                            min_dist = dist
+                            incumbent_eid = occ_k.id
+                        end
                     end
-                    k += 1
-                end
-                k = idx - 1
-                while k >= 1 && (tau_star - mid_taus[k]) < refract_dist
-                    dist = tau_star - mid_taus[k]
-                    if dist < min_dist
-                        min_dist = dist
-                        incumbent_eid = mid_occs[k].id
-                    end
-                    k -= 1
                 end
             end
 
-            if incumbent_eid == 0
-                if log(rand(rng)) < min(0.0, ln_R)
-                    new_occ = PureOccurrence(next_eid, mid, tau_star, curr_R, P; amplitude=1.0)
-                    next_eid += 1
-                    for r in 1:curr_R
-                        new_occ.u[r] = u_star_vec[r]
-                    end
-                    for k_idx in 1:N_cand
-                        j = cand_spk_indices[k_idx]
-                        p = cand_pkt_indices[k_idx]
-                        assign[j] = SpikeAssignment(new_occ.id, p)
-                        push!(new_occ.members, j)
-                        new_occ.counts[p] += 1
-                        new_occ.sum_t[p] += spike_t[j]
-                        new_occ.sum_t2[p] += spike_t[j] * spike_t[j]
-                    end
-                    new_occ.amplitude = rand(rng, Gamma(alpha_c + Float64(N_cand), 1.0 / (beta_c + total_mass)))
-                    occurrences[new_occ.id] = new_occ
-                    push!(intra_sweep_exclusion, (mid, tau_star))
-                    n_birthed += 1
-                    E_m += 1
+            # Re-evaluate against live chan_lam (after any earlier acceptances in this sweep)
+            llr_live, c_e, n_spk = eval_tau(tau_star)
+            tax_occ = compute_occurrence_slot_tax(max(Float64(E_m + 1), M_slots), E_m, n_spk)
+            llr_live <= tax_occ && continue
 
-                    ins_pos = searchsortedfirst(mid_taus, tau_star)
-                    insert!(mid_taus, ins_pos, tau_star)
-                    insert!(mid_occs, ins_pos, new_occ)
-
-                    for k_idx in 1:N_cand
-                        j_spk = cand_spk_indices[k_idx]
-                        c_ch = spike_chan[j_spk]
-                        pos = findfirst(==(j_spk), indices_bg[c_ch])
-                        if pos !== nothing
-                            deleteat!(times_bg[c_ch], pos)
-                            deleteat!(indices_bg[c_ch], pos)
-                        end
-                    end
-                    for p in 1:P
-                        pkt = m.packets[p]
-                        k = pkt.channel
-                        lam0 = max(bg_rates[k], 1e-12)
-                        N_bg_k = length(times_bg[k])
-                        W_mp[p] = (pkt.mass / lam0) * N_bg_k
-                    end
-                    W_m = sum(W_mp)
-                    denom_q = W_m + null_mass
-                    eps_m = denom_q > 0.0 ? (null_mass / denom_q) : 1.0
-                    if W_m > 0.0
-                        cum_W = cumsum(W_mp)
-                    end
-                end
-            else
+            if incumbent_eid != 0
                 incumbent = occurrences[incumbent_eid]
+                m_inc = get(motifs, incumbent.motif, m)
                 ev_incumbent = calc_marginal_log_evidence(
-                    m, incumbent.counts, incumbent.members, incumbent.tau, incumbent.u,
-                    spike_t, assign, bg_rates, act_mask;
-                    alpha_c=alpha_c, beta_c=beta_c, ou_ctx=ou_ctx
+                    m_inc, incumbent.counts, incumbent.members, incumbent.tau, incumbent.u,
+                    spike_t, assign, bg_rates, act_mask; ou_ctx=ou_ctx
                 )
-                if delta_ln_M_star > ev_incumbent + delta_margin
+                if llr_live > ev_incumbent + delta_margin
                     for j in incumbent.members
-                        assign[j] = SpikeAssignment(0, 0)
+                        (1 <= j <= length(assign) && assign[j].event_id == incumbent.id) && (assign[j] = SpikeAssignment(0, 0))
                     end
                     empty!(incumbent.members)
-                    fill!(incumbent.counts, 0)
-                    fill!(incumbent.sum_t, 0.0)
-                    fill!(incumbent.sum_t2, 0.0)
-                    for r in 1:min(length(incumbent.u), curr_R)
-                        incumbent.u[r] = u_star_vec[r]
-                    end
-                    for r in (curr_R + 1):length(incumbent.u)
-                        incumbent.u[r] = 0.0
-                    end
+                    incumbent.motif = mid
+                    resize!(incumbent.counts, P); fill!(incumbent.counts, 0)
+                    resize!(incumbent.sum_t, P); fill!(incumbent.sum_t, 0.0)
+                    resize!(incumbent.sum_t2, P); fill!(incumbent.sum_t2, 0.0)
+                    fill!(incumbent.u, 0.0)
                     incumbent.tau = tau_star
-                    for k_idx in 1:N_cand
-                        j = cand_spk_indices[k_idx]
-                        p = cand_pkt_indices[k_idx]
+                    incumbent.amplitude = c_e
+                    for k_idx in eachindex(seen_spk)
+                        j = seen_spk[k_idx]; p = best_p_buf[k_idx]
                         assign[j] = SpikeAssignment(incumbent.id, p)
                         push!(incumbent.members, j)
                         incumbent.counts[p] += 1
                         incumbent.sum_t[p] += spike_t[j]
                         incumbent.sum_t2[p] += spike_t[j] * spike_t[j]
                     end
-                    incumbent.amplitude = rand(rng, Gamma(alpha_c + Float64(N_cand), 1.0 / (beta_c + total_mass)))
-                    push!(intra_sweep_exclusion, (mid, tau_star))
                     n_overwritten += 1
-
-                    pos_inc = findfirst(o -> o.id == incumbent.id, mid_occs)
+                    pos_inc = findfirst(o -> o.id == incumbent.id, all_occs)
                     if pos_inc !== nothing
-                        deleteat!(mid_occs, pos_inc)
-                        deleteat!(mid_taus, pos_inc)
-                        ins_pos = searchsortedfirst(mid_taus, tau_star)
-                        insert!(mid_taus, ins_pos, tau_star)
-                        insert!(mid_occs, ins_pos, incumbent)
+                        deleteat!(all_occs, pos_inc); deleteat!(all_taus, pos_inc)
+                        ins_pos = searchsortedfirst(all_taus, tau_star)
+                        insert!(all_taus, ins_pos, tau_star); insert!(all_occs, ins_pos, incumbent)
                     end
+                    continue
+                elseif min_dist < delta_tau
+                    continue
+                end
+            end
 
-                    for k_idx in 1:N_cand
-                        j_spk = cand_spk_indices[k_idx]
-                        c_ch = spike_chan[j_spk]
-                        pos = findfirst(==(j_spk), indices_bg[c_ch])
-                        if pos !== nothing
-                            deleteat!(times_bg[c_ch], pos)
-                            deleteat!(indices_bg[c_ch], pos)
-                        end
+            # Birth new occurrence and add its rate onto live chan_lam
+            new_occ = PureOccurrence(next_eid, mid, tau_star, curr_R, P; amplitude=c_e)
+            next_eid += 1
+            for k_idx in eachindex(seen_spk)
+                j = seen_spk[k_idx]; p = best_p_buf[k_idx]
+                assign[j] = SpikeAssignment(new_occ.id, p)
+                push!(new_occ.members, j)
+                new_occ.counts[p] += 1
+                new_occ.sum_t[p] += spike_t[j]
+                new_occ.sum_t2[p] += spike_t[j] * spike_t[j]
+            end
+            occurrences[new_occ.id] = new_occ
+            n_birthed += 1
+            E_m += 1
+            ins_pos = searchsortedfirst(mid_taus, tau_star)
+            insert!(mid_taus, ins_pos, tau_star)
+            insert!(mid_occs, ins_pos, new_occ)
+
+            for (ci, c) in enumerate(active_chans)
+                spks_c = chan_to_spikes[c]
+                spk_view = view(spike_t, spks_c)
+                lams = chan_lam[ci]
+                for p in m.chan_to_packets[c]
+                    pkt = m.packets[p]
+                    sig2 = pkt.var; sig = sqrt(sig2)
+                    t_pred = tau_star + pkt.mu
+                    i_lo = searchsortedfirst(spk_view, t_pred - 4.0 * sig)
+                    i_hi = searchsortedlast(spk_view, t_pred + 4.0 * sig)
+                    coef = c_e * pkt.mass / (sqrt(2π) * sig)
+                    @inbounds for i in i_lo:i_hi
+                        dt = spike_t[spks_c[i]] - t_pred
+                        lams[i] += coef * exp(-0.5 * (dt * dt) / sig2)
                     end
-                    for p in 1:P
-                        pkt = m.packets[p]
-                        k = pkt.channel
-                        lam0 = max(bg_rates[k], 1e-12)
-                        N_bg_k = length(times_bg[k])
-                        W_mp[p] = (pkt.mass / lam0) * N_bg_k
-                    end
-                    W_m = sum(W_mp)
-                    W_m <= 0.0 && break
-                    cum_W = cumsum(W_mp)
                 end
             end
         end

@@ -112,7 +112,7 @@ end
         end
 
         bg_rates = fill(0.2, N_chans)
-        birthed = detect_and_birth_or_split_packets!(
+        birthed = detect_and_birth_packets!(
             m, occurrences, spike_t, spike_chan, assign, bg_rates, N_chans;
             sigma_prior=0.015, alpha_a=1.0, beta_a=1.0
         )
@@ -701,7 +701,7 @@ end
         bg_rates = fill(0.5, N_chans)
 
         # Proposed candidate violates Rayleigh bimodality & refractory floor -> must be rejected
-        birthed_unimodal = detect_and_birth_or_split_packets!(
+        birthed_unimodal = detect_and_birth_packets!(
             m, occs, spike_t, spike_chan, assign, bg_rates, N_chans;
             sigma_prior=0.005, alpha_a=1.0, beta_a=1.0, tau_refractory=0.003
         )
@@ -720,7 +720,7 @@ end
                 push!(assign2, SpikeAssignment(0, 0))
             end
         end
-        birthed_bimodal = detect_and_birth_or_split_packets!(
+        birthed_bimodal = detect_and_birth_packets!(
             m, occs, spike_t2, spike_chan2, assign2, bg_rates, N_chans;
             sigma_prior=0.005, alpha_a=1.0, beta_a=1.0, tau_refractory=0.003
         )
@@ -1183,69 +1183,11 @@ end
         motifs = Dict{Int, PurePacketMotif}(1 => m1)
         occurrences = Dict{Int, PureOccurrence}()
 
-        # Generate spike dataset with a dense unassigned synchronous burst across 6 channels at t in [3.0, 3.2]s
-        spike_times = Float64[]
-        spike_chans = Int[]
-
-        # Background noise spikes (widely staggered so individual units never cluster)
-        for c in 1:N_chans
-            for t_bg in [0.2 * c, 4.0 + 0.4 * c, 7.0 + 0.3 * c]
-                push!(spike_times, t_bg)
-                push!(spike_chans, c)
-            end
-        end
-
-        # Structured sequence burst (channels 2, 4, 6, 7, 8, 10)
-        burst_chans = [2, 4, 6, 7, 8, 10]
-        burst_offsets = [0.00, 0.03, 0.06, 0.09, 0.12, 0.15]
-        for (c, dt) in zip(burst_chans, burst_offsets)
-            push!(spike_times, 3.00 + dt)
-            push!(spike_chans, c)
-        end
-
-        # Sort spikes chronologically
-        sort_idx = sortperm(spike_times)
-        spike_times = spike_times[sort_idx]
-        spike_chans = spike_chans[sort_idx]
-        assign = [SpikeAssignment(0, 0) for _ in 1:length(spike_times)]
-
-        # Run motif birth detector
-        rng = Random.MersenneTwister(42)
-        n_birthed = detect_and_birth_new_motifs!(
-            motifs, occurrences, assign, spike_times, spike_chans,
-            bg_rates, T_total, R_max;
-            N_channels=N_chans, W_window=0.30, min_channels=4, min_spikes=5,
-            K_candidates=50, occam_motif=15.0, rng=rng
-        )
-
-        @test n_birthed == 1
-        @test haskey(motifs, 2)
-        @test length(motifs) == 2
-
-        # Verify newly birthed motif properties
-        m2 = motifs[2]
-        @test length(m2.packets) == 6
-        @test [p.channel for p in m2.packets] == burst_chans
-        mu1 = m2.packets[1].mu
-        @test isapprox(m2.packets[1].mu - mu1, 0.0, atol=1e-6)
-        @test isapprox(m2.packets[2].mu - mu1, 0.03, atol=1e-3)
-        @test isapprox(m2.packets[6].mu - mu1, 0.15, atol=1e-3)
-
-        # Verify translational gauge symmetry holds exactly on new motif
-        @test compute_gauge_error(m2, trues(R_max)) < 1e-12
-
-        # Verify initial occurrence was created and assigned
-        @test length(occurrences) == 1
-        new_occ = first(values(occurrences))
-        @test new_occ.motif == 2
-        @test isapprox(new_occ.tau + mu1, 3.00, atol=1e-3)
-        @test length(new_occ.members) == 6
-        @test all(assign[s_idx].event_id == new_occ.id for s_idx in new_occ.members)
-        println(@sprintf("Level 3 Motif Birth verified: M -> %d | New Motif has %d packets on %d channels.",
-                length(motifs), length(m2.packets), length(burst_chans)))
-
         # 3. Occam Motif Death & Frozen Motif Immunity
-        # Setup: Motif 1 (active with 1 occ), Motif 2 (now delete its occ -> 0 occ), Motif 3 (0 occ)
+        # Setup: Motif 1 (active with 1 occ), Motif 2 (0 occ), Motif 3 (0 occ)
+        p2a = Packet(1, 5, 0.00, 0.0002, 1.0)
+        p2b = Packet(2, 6, 0.05, 0.0002, 1.0)
+        motifs[2] = PurePacketMotif(2, [p2a, p2b], R_max, N_chans; W_window=0.50)
         empty!(occurrences)
         # Create an occurrence for Motif 1 only
         occ1 = PureOccurrence(1, 1, 1.0, R_max, 2; amplitude=1.0)

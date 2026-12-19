@@ -26,7 +26,7 @@ for (mid, pm) in sort(collect(model.motifs), by=x->x[1])
     P_before = length(pm.packets)
     
     # Warm-up / exact measurement with @timed
-    stats = @timed PurePacketPPSeq.detect_and_birth_or_split_packets!(
+    stats = @timed PurePacketPPSeq.detect_and_birth_packets!(
         pm, occ_list, data.t, data.neuron, model.assign, model.bg_rates, data.N_channels;
         chan_spikes=data.chan_to_spikes, ou_ctx=model.ou_ctx, sigma_prior=0.015,
         alpha_a=1.0, beta_a=1.0,

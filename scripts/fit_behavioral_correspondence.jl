@@ -154,7 +154,7 @@ function step_behavioral_correspondence_sweep!(
         taus_m = motif_taus[mid]
         dyn_reach = length(taus_m) >= 2 ? (0.5 * median(diff(taus_m))) : (0.5 * T_total)
 
-        birthed = detect_and_birth_or_split_packets!(
+        birthed = detect_and_birth_packets!(
             pm, occs_m, spike_t, spike_chan, assign, bg_rates, N_channels;
             channels=behavioral_channels,
             chan_spikes=chan_to_spikes,

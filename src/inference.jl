@@ -259,6 +259,146 @@ function allocate_birth_buffers(chan_to_spikes::Vector{Vector{Int}})
     return (bg_times = bg_times, bg_indices = bg_indices)
 end
 
+function update_local_200spk_bg!(
+    ou_ctx::ContinuousOUContext,
+    bg_rates::Vector{Float64},
+    assign::Vector{SpikeAssignment},
+    spike_t::Vector{Float64},
+    spike_neuron::Vector{Int},
+    T_total::Float64
+)
+    n_reg = size(ou_ctx.x_region, 1)
+    n_chan = size(ou_ctx.delta_x, 1)
+    w_spk = 200
+    half_w = 100
+
+    # Collect sorted background-assigned spike times per region and per cell
+    bg_reg = [Float64[] for _ in 1:n_reg]
+    bg_cell = [Float64[] for _ in 1:n_chan]
+    @inbounds for i in eachindex(assign)
+        if assign[i].event_id == 0
+            c = spike_neuron[i]
+            t = spike_t[i]
+            push!(bg_cell[c], t)
+            r = ou_ctx.channel_region[c]
+            if 1 <= r <= n_reg
+                push!(bg_reg[r], t)
+            end
+        end
+    end
+
+    # 1. Shared regional rate x_region[r, b] from 200 surrounding background spikes per spike
+    pref_reg = zeros(Float64, n_reg, ou_ctx.B_net + 1)
+    @inbounds for r in 1:n_reg
+        t_vec = bg_reg[r]
+        n_r = length(t_vec)
+        if n_r <= w_spk
+            for b in 1:ou_ctx.B_net
+                ou_ctx.x_region[r, b] = 0.0
+            end
+            continue
+        end
+        base_r = 0.0
+        for c in 1:n_chan
+            if ou_ctx.channel_region[c] == r
+                base_r += bg_rates[c]
+            end
+        end
+        base_r = max(base_r, 1e-6)
+        lg_spk = Vector{Float64}(undef, n_r)
+        for k in 1:n_r
+            lo = max(1, k - half_w)
+            hi = min(n_r, lo + w_spk)
+            if hi == n_r
+                lo = max(1, hi - w_spk)
+            end
+            dt_span = max(t_vec[hi] - t_vec[lo], 1e-6)
+            lam_loc = Float64(hi - lo) / dt_span
+            lg_spk[k] = clamp(log(max(lam_loc, 1e-12) / base_r), -2.5, 2.5)
+        end
+        m_reg = -Inf
+        for b in 1:ou_ctx.B_net
+            t_b = (b - 0.5) * ou_ctx.dt_net
+            idx = searchsortedfirst(t_vec, t_b)
+            if idx == 1
+                k = 1
+            elseif idx > n_r
+                k = n_r
+            else
+                k = (t_b - t_vec[idx - 1] <= t_vec[idx] - t_b) ? (idx - 1) : idx
+            end
+            v = lg_spk[k]
+            ou_ctx.x_region[r, b] = v
+            v > m_reg && (m_reg = v)
+        end
+        s_exp_reg = 0.0
+        for b in 1:ou_ctx.B_net
+            s_exp_reg += exp(ou_ctx.x_region[r, b] - m_reg)
+        end
+        lme_reg = m_reg + log(s_exp_reg / Float64(ou_ctx.B_net))
+        for b in 1:ou_ctx.B_net
+            v = clamp(ou_ctx.x_region[r, b] - lme_reg, -2.5, 2.5)
+            ou_ctx.x_region[r, b] = v
+            pref_reg[r, b + 1] = pref_reg[r, b] + v
+        end
+    end
+
+    # 2. Per-cell residual drift delta_x[c, b] from 200 surrounding background spikes of cell c
+    @inbounds for c in 1:n_chan
+        t_vec = bg_cell[c]
+        n_c = length(t_vec)
+        if n_c <= w_spk
+            for b in 1:ou_ctx.B_cell
+                ou_ctx.delta_x[c, b] = 0.0
+            end
+            continue
+        end
+        r = ou_ctx.channel_region[c]
+        has_reg = (1 <= r <= n_reg)
+        base_c = max(bg_rates[c], 1e-6)
+        lg_spk = Vector{Float64}(undef, n_c)
+        for k in 1:n_c
+            lo = max(1, k - half_w)
+            hi = min(n_c, lo + w_spk)
+            if hi == n_c
+                lo = max(1, hi - w_spk)
+            end
+            dt_span = max(t_vec[hi] - t_vec[lo], 1e-6)
+            lam_c = Float64(hi - lo) / dt_span
+            reg_mean = 0.0
+            if has_reg
+                b_lo = clamp(floor(Int, t_vec[lo] / ou_ctx.dt_net) + 1, 1, ou_ctx.B_net)
+                b_hi = clamp(floor(Int, t_vec[hi] / ou_ctx.dt_net) + 1, b_lo, ou_ctx.B_net)
+                reg_mean = (pref_reg[r, b_hi + 1] - pref_reg[r, b_lo]) / Float64(b_hi - b_lo + 1)
+            end
+            lg_spk[k] = log(max(lam_c, 1e-12) / base_c) - reg_mean
+        end
+        m_cell = -Inf
+        for b in 1:ou_ctx.B_cell
+            t_b = (b - 0.5) * ou_ctx.dt_cell
+            idx = searchsortedfirst(t_vec, t_b)
+            if idx == 1
+                k = 1
+            elseif idx > n_c
+                k = n_c
+            else
+                k = (t_b - t_vec[idx - 1] <= t_vec[idx] - t_b) ? (idx - 1) : idx
+            end
+            v = lg_spk[k]
+            ou_ctx.delta_x[c, b] = v
+            v > m_cell && (m_cell = v)
+        end
+        s_exp_cell = 0.0
+        for b in 1:ou_ctx.B_cell
+            s_exp_cell += exp(ou_ctx.delta_x[c, b] - m_cell)
+        end
+        lme_cell = m_cell + log(s_exp_cell / Float64(ou_ctx.B_cell))
+        for b in 1:ou_ctx.B_cell
+            ou_ctx.delta_x[c, b] = clamp(ou_ctx.delta_x[c, b] - lme_cell, -2.5, 2.5)
+        end
+    end
+end
+
 """
     step_pure_packet_sweep!(
         sweep::Int,
@@ -311,12 +451,17 @@ function step_pure_packet_sweep!(
     delta_margin::Float64=3.0,
     frozen_motif_ids::Set{Int}=Set{Int}(),
     allow_motif_birth::Bool=false,
+    enable_manifold::Bool=true,
+    allow_multi_packets::Bool=true,
+    use_ou_bg::Bool=true,
+    seed_cache::Union{Nothing, Dict{Tuple{Int, Int}, Tuple{Float64, Float64}}}=nothing,
     rng::AbstractRNG=Random.default_rng()
 )
     N_channels = length(bg_rates)
 
     # 0. Mechanism m=3: Dynamic Motif Archetype Birth (M -> M+1) from Background Spikes
     n_motifs_birthed = 0
+    birthed_seed_info = seed_cache !== nothing ? Dict{Int, Tuple{Int, Int, Float64, Int}}() : nothing
     if allow_motif_birth
         n_motifs_birthed = detect_and_birth_new_motifs!(
             motifs, occurrences, assign, spike_t, spike_neuron,
@@ -324,7 +469,8 @@ function step_pure_packet_sweep!(
             N_channels=N_channels, occam_motif=nothing, gamma_motif=gamma_m,
             alpha_a=alpha_a, beta_a=beta_a, alpha_c=alpha_c, beta_c=beta_c,
             alpha_m=alpha_m, beta_m=beta_m,
-            counts_bg=counts_bg, ou_ctx=ou_ctx, rng=rng
+            counts_bg=counts_bg, ou_ctx=ou_ctx,
+            seed_cache=seed_cache, birthed_seed_info=birthed_seed_info, rng=rng
         )
     end
 
@@ -339,14 +485,22 @@ function step_pure_packet_sweep!(
         ou_ctx=ou_ctx, rng=rng
     )
 
-    # 2. Mechanism m=2: Marginal Negative Binomial Occurrence Pruning
-    pruned_occ_ids = prune_dead_occurrences!(
-        occurrences, motifs, spike_t, assign, bg_rates, T_total, ard_state.active_mask;
-        chan_to_spikes=chan_to_spikes, counts_bg=counts_bg,
-        alpha_c=alpha_c, beta_c=beta_c, alpha_m=alpha_m, beta_m=beta_m, gamma_m=gamma_m,
-        ou_ctx=ou_ctx, rng=rng
-    )
-    n_pruned = length(pruned_occ_ids)
+    # 2. Mechanism m=1: Nonparametric Continuous Bayes Factor Packet Birth
+    occ_density_birth = Float64(length(occurrences)) / max(T_total, 1e-6)
+    for (mid, pm) in motifs
+        mid in frozen_motif_ids && continue
+        occ_list = [occ for occ in values(occurrences) if occ.motif == mid]
+        isempty(occ_list) && continue
+        detect_and_birth_packets!(
+            pm, occ_list, spike_t, spike_neuron, assign, bg_rates, N_channels;
+            chan_spikes=chan_to_spikes, ou_ctx=ou_ctx, sigma_prior=0.015,
+            alpha_a=alpha_a, beta_a=beta_a,
+            active_mask=ard_state.active_mask, ard_alphas=ard_state.alpha,
+            allow_multi_packets=allow_multi_packets,
+            occ_density=occ_density_birth
+        )
+        project_translational_gauge!(pm, ard_state.active_mask)
+    end
 
     # 3. Sampler: Channel-First Routed Dual-Index Spike Resampling (Multi-threaded)
     chan_to_motifs = update_chan_to_motifs(motifs, N_channels)
@@ -367,42 +521,22 @@ function step_pure_packet_sweep!(
         ou_ctx=ou_ctx
     )
 
-    # Clean up dead and hollowed-out occurrences (N_active_pkts < 2)
-    prune_dead_occurrences!(
-        occurrences, motifs, spike_t, assign, bg_rates, T_total, ard_state.active_mask;
-        chan_to_spikes=chan_to_spikes, counts_bg=counts_bg,
-        alpha_c=alpha_c, beta_c=beta_c, alpha_m=alpha_m, beta_m=beta_m,
-        gamma_m=gamma_m, ou_ctx=ou_ctx, rng=rng
-    )
-
-    # 4. Mechanism m=4: Occurrence Coordinates u_e with Continuous Student-t Precisions
-    for (eid, occ) in occurrences
-        pm = motifs[occ.motif]
-        P = length(pm.packets)
-        res = zeros(Float64, P)
-        prec = zeros(Float64, P)
-        for p in 1:P
-            c = occ.counts[p]
-            if c > 0
-                mean_t = occ.sum_t[p] / c
-                res[p] = mean_t - (occ.tau + pm.packets[p].mu)
-                prec[p] = c / pm.packets[p].var
-            end
+    # Rebuild occ.members from assign so downstream evidence/pruning stays exact
+    for occ in values(occurrences)
+        empty!(occ.members)
+    end
+    @inbounds for s_idx in eachindex(assign)
+        eid = assign[s_idx].event_id
+        if eid > 0 && haskey(occurrences, eid)
+            push!(occurrences[eid].members, s_idx)
         end
-        tau_prec = get(ou_ctx.tau_precisions, eid, 1.0)
-        sample_occurrence_coordinate!(occ.u, pm, ard_state.active_mask, res, prec; tau_precision=tau_prec, rng=rng)
     end
 
-    # 5. Mechanism m=4 & m=3: Translational Gauge Loadings W
-    for (mid, pm) in motifs
-        occ_list = [occ for occ in values(occurrences) if occ.motif == mid]
-        isempty(occ_list) && continue
-        P = length(pm.packets)
-        E_m = length(occ_list)
-        u_list = [occ.u for occ in occ_list]
-        res_list = Vector{Vector{Float64}}(undef, E_m)
-        prec_list = Vector{Vector{Float64}}(undef, E_m)
-        for (idx, occ) in enumerate(occ_list)
+    if enable_manifold
+        # 4. Mechanism m=4: Occurrence Coordinates u_e with Continuous Student-t Precisions
+        for (eid, occ) in occurrences
+            pm = motifs[occ.motif]
+            P = length(pm.packets)
             res = zeros(Float64, P)
             prec = zeros(Float64, P)
             for p in 1:P
@@ -413,18 +547,43 @@ function step_pure_packet_sweep!(
                     prec[p] = c / pm.packets[p].var
                 end
             end
-            res_list[idx] = res
-            prec_list[idx] = prec
+            tau_prec = get(ou_ctx.tau_precisions, eid, 1.0)
+            sample_occurrence_coordinate!(occ.u, pm, ard_state.active_mask, res, prec; tau_precision=tau_prec, rng=rng)
         end
-        sample_packet_loadings!(pm, ard_state.alpha, ard_state.active_mask, u_list, res_list, prec_list; rng=rng)
-    end
 
-    # 6. Mechanism m=4: Global ARD Precisions, Pruning, & Dynamic Birth
-    all_pm = collect(values(motifs))
-    sample_global_ard_precisions!(ard_state, all_pm; rng=rng)
-    prune_inactive_axes!(ard_state, all_pm)
-    if sweep >= 2
-        check_and_birth_axis!(ard_state, motifs, collect(values(occurrences)); rng=rng)
+        # 5. Mechanism m=4 & m=3: Translational Gauge Loadings W
+        for (mid, pm) in motifs
+            occ_list = [occ for occ in values(occurrences) if occ.motif == mid]
+            isempty(occ_list) && continue
+            P = length(pm.packets)
+            E_m = length(occ_list)
+            u_list = [occ.u for occ in occ_list]
+            res_list = Vector{Vector{Float64}}(undef, E_m)
+            prec_list = Vector{Vector{Float64}}(undef, E_m)
+            for (idx, occ) in enumerate(occ_list)
+                res = zeros(Float64, P)
+                prec = zeros(Float64, P)
+                for p in 1:P
+                    c = occ.counts[p]
+                    if c > 0
+                        mean_t = occ.sum_t[p] / c
+                        res[p] = mean_t - (occ.tau + pm.packets[p].mu)
+                        prec[p] = c / pm.packets[p].var
+                    end
+                end
+                res_list[idx] = res
+                prec_list[idx] = prec
+            end
+            sample_packet_loadings!(pm, ard_state.alpha, ard_state.active_mask, u_list, res_list, prec_list; rng=rng)
+        end
+
+        # 6. Mechanism m=4: Global ARD Precisions, Pruning, & Dynamic Birth
+        all_pm = collect(values(motifs))
+        sample_global_ard_precisions!(ard_state, all_pm; rng=rng)
+        prune_inactive_axes!(ard_state, all_pm)
+        if sweep >= 2
+            check_and_birth_axis!(ard_state, motifs, collect(values(occurrences)); rng=rng)
+        end
     end
 
     # 7. Mechanism m=2: Occurrence Onsets tau_e
@@ -451,6 +610,7 @@ function step_pure_packet_sweep!(
     end
 
     # 10. Mechanism m=1: Reversible-Jump Pruning of Inactive Packets (Detailed Balance Reverse Jump)
+    occ_density_prune = Float64(length(occurrences)) / max(T_total, 1e-6)
     for (mid, pm) in motifs
         mid in frozen_motif_ids && continue
         occ_list = [occ for occ in values(occurrences) if occ.motif == mid]
@@ -460,40 +620,54 @@ function step_pure_packet_sweep!(
             spike_t=spike_t, spike_chan=spike_neuron, assign=assign,
             ou_ctx=ou_ctx, active_mask=ard_state.active_mask, ard_alphas=ard_state.alpha,
             sigma_prior=0.015, alpha_a=alpha_a, beta_a=beta_a,
-            counts_bg=counts_bg, rng=rng
+            counts_bg=counts_bg, occ_density=occ_density_prune, rng=rng
+        )
+        merge_redundant_packets!(
+            pm, occ_list, spike_t, assign, bg_rates, N_channels;
+            ou_ctx=ou_ctx, active_mask=ard_state.active_mask, ard_alphas=ard_state.alpha,
+            sigma_prior=0.015, occ_density=occ_density_prune
         )
         project_translational_gauge!(pm, ard_state.active_mask)
     end
 
-    # 11. Mechanism m=1 & m=3: Nonparametric Continuous Bayes Factor Birth & Split
-    if sweep >= 2
-        for (mid, pm) in motifs
-            mid in frozen_motif_ids && continue
-            occ_list = [occ for occ in values(occurrences) if occ.motif == mid]
-            isempty(occ_list) && continue
-            detect_and_birth_or_split_packets!(
-                pm, occ_list, spike_t, spike_neuron, assign, bg_rates, N_channels;
-                chan_spikes=chan_to_spikes, ou_ctx=ou_ctx, sigma_prior=0.015,
-                alpha_a=alpha_a, beta_a=beta_a,
-                active_mask=ard_state.active_mask, ard_alphas=ard_state.alpha
-            )
-            project_translational_gauge!(pm, ard_state.active_mask)
-        end
-    end
+    # 11. Mechanism m=2: Marginal Negative Binomial Occurrence Pruning
+    pruned_occ_deficits = seed_cache !== nothing ? Dict{Int, Float64}() : nothing
+    pruned_occ_ids = prune_dead_occurrences!(
+        occurrences, motifs, spike_t, assign, bg_rates, T_total, ard_state.active_mask;
+        chan_to_spikes=chan_to_spikes, counts_bg=counts_bg,
+        alpha_c=alpha_c, beta_c=beta_c, alpha_m=alpha_m, beta_m=beta_m, gamma_m=gamma_m,
+        ou_ctx=ou_ctx, pruned_occ_deficits=pruned_occ_deficits, rng=rng
+    )
+    n_pruned = length(pruned_occ_ids)
 
-    # 11b. Mechanism m=3: Reversible-Jump Pruning of Dead & Sub-Marginal Singleton Motifs
+    # 12. Mechanism m=3: Reversible-Jump Pruning of Dead & Sub-Marginal Singleton Motifs
+    pruned_deficits = seed_cache !== nothing ? Dict{Int, Float64}() : nothing
     pruned_mids = prune_dead_motifs!(
         motifs, occurrences, frozen_motif_ids;
         spike_t=spike_t, spike_neuron=spike_neuron, assign=assign,
         bg_rates=bg_rates, counts_bg=counts_bg, active_mask=ard_state.active_mask,
         ou_ctx=ou_ctx, T_total=T_total,
         gamma_motif=gamma_m, alpha_c=alpha_c, beta_c=beta_c, beta_a=beta_a,
-        alpha_m=alpha_m, beta_m=beta_m, sigma_prior=0.015, rng=rng
+        alpha_m=alpha_m, beta_m=beta_m, sigma_prior=0.015,
+        pruned_deficits=pruned_deficits, rng=rng
     )
+    if seed_cache !== nothing && birthed_seed_info !== nothing
+        for mid in pruned_mids
+            if haskey(birthed_seed_info, mid)
+                ch_s, anchor_s, lam_geo_s, nw_s = birthed_seed_info[mid]
+                D_p = haskey(pruned_deficits, mid) ? pruned_deficits[mid] : get(pruned_occ_deficits, mid, 0.0)
+                seed_cache[(ch_s, anchor_s)] = (lam_geo_s, lam_geo_s * exp(-D_p / Float64(max(1, nw_s))))
+            end
+        end
+    end
 
-    # 12. Mechanism m=5 & m=0: Conjugate Triad Continuous Adaptation
-    update_regional_ou!(ou_ctx, assign, spike_t, spike_neuron, bg_rates; max_iter=2)
-    update_cell_ou!(ou_ctx, assign, spike_t, spike_neuron, bg_rates; max_iter=2)
+    # 13. Mechanism m=5 & m=0: Conjugate Triad Continuous Adaptation (after pruning releases dead spikes)
+    if use_ou_bg
+        update_regional_ou!(ou_ctx, assign, spike_t, spike_neuron, bg_rates; max_iter=2)
+        update_cell_ou!(ou_ctx, assign, spike_t, spike_neuron, bg_rates; max_iter=2)
+    else
+        update_local_200spk_bg!(ou_ctx, bg_rates, assign, spike_t, spike_neuron, T_total)
+    end
     update_motif_ou!(ou_ctx, occurrences, motifs; max_iter=2)
 
     update_continuous_background_rates!(
@@ -567,6 +741,9 @@ function step_pure_packet_sweep!(
     delta_margin::Float64=3.0,
     frozen_motif_ids::Set{Int}=Set{Int}(),
     allow_motif_birth::Bool=false,
+    enable_manifold::Bool=true,
+    allow_multi_packets::Bool=true,
+    use_ou_bg::Bool=true,
     rng::AbstractRNG=Random.default_rng()
 )
     t_bufs = thread_bufs !== nothing ? thread_bufs : allocate_thread_buffers(Threads.maxthreadid(); rng=rng)
@@ -583,6 +760,9 @@ function step_pure_packet_sweep!(
         alpha_a=alpha_a, beta_a=beta_a, alpha_m=alpha_m, beta_m=beta_m,
         delta_margin=delta_margin,
         frozen_motif_ids=frozen_motif_ids, allow_motif_birth=allow_motif_birth,
+        enable_manifold=enable_manifold,
+        allow_multi_packets=allow_multi_packets,
+        use_ou_bg=use_ou_bg,
         rng=rng
     )
 end
@@ -615,11 +795,18 @@ function fit!(
     checkpoint_interval::Int=5,
     frozen_motif_ids::Set{Int}=Set{Int}(),
     allow_motif_birth::Bool=false,
+    enable_manifold::Bool=true,
+    allow_multi_packets::Bool=true,
+    use_ou_bg::Bool=true,
     rng::AbstractRNG=Random.default_rng()
 )
     # Pre-allocate sweep buffers
     thread_bufs = allocate_thread_buffers(Threads.maxthreadid(); rng=rng)
     birth_bufs = allocate_birth_buffers(data.chan_to_spikes)
+    seed_cache = Dict{Tuple{Int, Int}, Tuple{Float64, Float64}}()
+    if !use_ou_bg
+        update_local_200spk_bg!(model.ou_ctx, model.bg_rates, model.assign, data.t, data.neuron, data.T_total)
+    end
 
     println(@sprintf("\nStarting Sweeps %d to %d on marked point-process (T = %.2f s)...", start_sweep, sweeps, data.T_total))
     print_diagnostics_header()
@@ -637,6 +824,10 @@ function fit!(
                 thread_bufs.tl_occ, thread_bufs.tl_pkt, thread_bufs.tl_logw, thread_bufs.tl_rng;
                 bg_times=birth_bufs.bg_times, bg_indices=birth_bufs.bg_indices,
                 frozen_motif_ids=frozen_motif_ids, allow_motif_birth=allow_motif_birth,
+                enable_manifold=enable_manifold,
+                allow_multi_packets=allow_multi_packets,
+                use_ou_bg=use_ou_bg,
+                seed_cache=seed_cache,
                 rng=rng
             )
 

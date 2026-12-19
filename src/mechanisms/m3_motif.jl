@@ -97,7 +97,7 @@ function detect_and_birth_new_motifs!(
     R_current::Int;
     N_channels::Int=411,
     W_reach::Float64=0.75,
-    min_packets::Int=2,
+    min_packets::Int=1,
     min_spikes::Int=2,
     K_candidates::Int=30,
     occam_motif::Union{Float64, Nothing}=nothing,
@@ -112,100 +112,169 @@ function detect_and_birth_new_motifs!(
     ou_ctx::Union{Nothing, ContinuousOUContext}=nothing,
     rng::AbstractRNG=Random.default_rng(),
     W_window::Union{Nothing, Float64}=nothing,
-    min_channels::Union{Nothing, Int}=nothing
+    min_channels::Union{Nothing, Int}=nothing,
+    seed_cache::Union{Nothing, Dict{Tuple{Int, Int}, Tuple{Float64, Float64}}}=nothing,
+    birthed_seed_info::Union{Nothing, Dict{Int, Tuple{Int, Int, Float64, Int}}}=nothing
 )::Int
     N_spikes = length(spike_t)
     N_spikes < min_spikes && return 0
 
     reach = W_window !== nothing ? W_window : W_reach
     req_chans = min_channels !== nothing ? min_channels : 1
-    req_pkts = max(min_packets, 2)
+    req_pkts = max(min_packets, 1)
 
-    bg_spike_indices = Int[]
-    sizehint!(bg_spike_indices, 128)
-    for _ in 1:K_candidates
-        rand_idx = rand(rng, 1:N_spikes)
-        if assign[rand_idx].event_id == 0
-            push!(bg_spike_indices, rand_idx)
+    tau_ref = 0.003
+    chan_pen = log(Float64(max(1, N_channels)))
+
+    # Precompute live explained rate lam_all[idx] = lam_bg + sum_{existing occs} lam_occ on ALL spikes
+    lam_all = Vector{Float64}(undef, N_spikes)
+    chan_counts = zeros(Int, N_channels)
+    min_prior = 1.0 / (1.0 + T_total)
+    base_bg_tot = sum(1 <= c <= length(bg_rates) ? max(bg_rates[c], min_prior) : 0.5 for c in 1:N_channels; init=0.0)
+    pooled_lam = Vector{Float64}(undef, N_spikes)
+    if N_spikes > 200
+        w_spk = 200
+        half_w = 100
+        @inbounds for idx in 1:N_spikes
+            lo = max(1, idx - half_w)
+            hi = min(N_spikes, lo + w_spk)
+            if hi == N_spikes
+                lo = max(1, hi - w_spk)
+            end
+            dt_span = max(spike_t[hi] - spike_t[lo], 1e-6)
+            pooled_lam[idx] = max(Float64(hi - lo) / dt_span, 1e-12)
+        end
+    else
+        fill!(pooled_lam, base_bg_tot)
+    end
+    @inbounds for idx in 1:N_spikes
+        c = spike_neuron[idx]
+        t_s = spike_t[idx]
+        if 1 <= c <= N_channels
+            chan_counts[c] += 1
+        end
+        lam_all[idx] = if ou_ctx !== nothing
+            max(exp(evaluate_background_log_intensity(ou_ctx, bg_rates, c, t_s)), 1e-12)
+        else
+            (1 <= c <= length(bg_rates)) ? max(bg_rates[c], min_prior) : 0.5
         end
     end
-    isempty(bg_spike_indices) && return 0
+
+    for occ in values(occurrences)
+        haskey(motifs, occ.motif) || continue
+        m_ex = motifs[occ.motif]
+        for pkt in m_ex.packets
+            sig = sqrt(pkt.var)
+            pred_s = 0.0
+            @inbounds for r in 1:min(size(m_ex.W, 1), length(occ.u))
+                pred_s += m_ex.W[r, pkt.id] * occ.u[r]
+            end
+            t_pred = occ.tau + pkt.mu + pred_s
+            i_lo = searchsortedfirst(spike_t, t_pred - 4.0 * sig)
+            i_hi = searchsortedlast(spike_t, t_pred + 4.0 * sig)
+            coef = occ.amplitude * pkt.mass / (sqrt(2π) * sig)
+            @inbounds for idx in i_lo:i_hi
+                dt = spike_t[idx] - t_pred
+                rate_val = coef * exp(-0.5 * (dt * dt) / pkt.var)
+                pooled_lam[idx] += rate_val
+                if spike_neuron[idx] == pkt.channel
+                    lam_all[idx] += rate_val
+                end
+            end
+        end
+    end
+
+    # Collect ALL spikes per channel for assignment-independent CUSUM seeding
+    chan_t = [Float64[] for _ in 1:N_channels]
+    chan_lam = [Float64[] for _ in 1:N_channels]
+    @inbounds for idx in 1:N_spikes
+        c = spike_neuron[idx]
+        if 1 <= c <= N_channels
+            push!(chan_t[c], spike_t[idx])
+            push!(chan_lam[c], lam_all[idx])
+        end
+    end
+
+    seeds = @NamedTuple{t0::Float64, t_start::Float64, t_end::Float64, net::Float64, chan::Int}[]
+    for c in 1:N_channels
+        length(chan_t[c]) < 2 && continue
+        for ex in cusum_scan_excursions(chan_t[c], chan_lam[c], tau_ref; extra_tax=chan_pen)
+            push!(seeds, (t0=ex.t0, t_start=ex.t_start, t_end=ex.t_end, net=ex.net, chan=c))
+        end
+    end
+    for ex in cusum_scan_excursions(spike_t, pooled_lam, tau_ref; propose_only=true)
+        push!(seeds, (t0=ex.t0, t_start=ex.t_start, t_end=ex.t_end, net=ex.net, chan=0))
+    end
+    isempty(seeds) && return 0
+    sort!(seeds, by=s -> s.net, rev=true)
 
     n_motifs_birthed = 0
-    sigma_prior = 0.015
-    var_prior = sigma_prior^2
-    delta_t_sep = 2.0 * sqrt(2.0) * sigma_prior # Rayleigh packet separation limit (~42.4 ms)
 
-    for anchor_idx in bg_spike_indices
-        t_seed = spike_t[anchor_idx]
-        t_start = max(0.0, t_seed - reach)
-        t_end = min(t_seed + reach, T_total)
-        (t_end - t_start) < delta_t_sep && continue
+    for sd in seeds
+        t_seed = sd.t0
+        t_start = W_window !== nothing ? max(0.0, t_seed - W_window) : max(0.0, sd.t_start - 1e-6)
+        t_end = W_window !== nothing ? min(t_seed + W_window, T_total) : min(sd.t_end + 1e-6, T_total)
+        (t_end - t_start) < 2.0 * tau_ref && continue
 
         i_start = searchsortedfirst(spike_t, t_start)
         i_stop = searchsortedlast(spike_t, t_end)
+        i_start > i_stop && continue
 
-        # Collect unassigned background spikes by channel
-        chan_spk = Dict{Int, Vector{Int}}()
-        for idx in i_start:i_stop
-            if assign[idx].event_id == 0
-                c = spike_neuron[idx]
-                push!(get!(chan_spk, c, Int[]), idx)
+        nw_win = i_stop - i_start + 1
+        sum_log_lam = 0.0
+        @inbounds for idx in i_start:i_stop
+            sum_log_lam += log(max(lam_all[idx], 1e-12))
+        end
+        lam_geo = exp(sum_log_lam / Float64(nw_win))
+        anchor_idx = 0
+        best_dt = Inf
+        @inbounds for idx in i_start:i_stop
+            if sd.chan == 0 || spike_neuron[idx] == sd.chan
+                dt_a = abs(spike_t[idx] - t_seed)
+                if dt_a < best_dt
+                    best_dt = dt_a
+                    anchor_idx = idx
+                end
+            end
+        end
+        if anchor_idx == 0
+            anchor_idx = i_start
+        end
+        s_key = (sd.chan, anchor_idx)
+        if seed_cache !== nothing && haskey(seed_cache, s_key)
+            if lam_geo >= seed_cache[s_key][2]
+                continue
             end
         end
 
-        isempty(chan_spk) && continue
+        # Collect ALL spikes by channel in [t_start, t_end] (assignment-independent)
+        chan_spk = Dict{Int, Vector{Int}}()
+        for idx in i_start:i_stop
+            c = spike_neuron[idx]
+            push!(get!(chan_spk, c, Int[]), idx)
+        end
 
-        # Rayleigh clustering per channel into candidate packets
-        cand_pkts = @NamedTuple{chan::Int, spikes::Vector{Int}, mu::Float64, a_post::Float64, llr::Float64, net_evidence::Float64}[]
+        length(chan_spk) < req_chans && continue
 
+        # Per-channel CUSUM + 3-step responsibility-EM candidate packets
+        cand_pkts = @NamedTuple{chan::Int, spikes::Vector{Int}, mu::Float64, var::Float64, a_post::Float64, llr::Float64, nw::Int, net_evidence::Float64}[]
+
+        partner_chan_pen = log(max(1.0, Float64(N_channels - 1) / 2.0))
         for (c, spk_list) in chan_spk
-            sort!(spk_list, by=s -> spike_t[s])
-            
-            clusters = Vector{Int}[]
-            curr_cluster = Int[spk_list[1]]
-            for j in 2:length(spk_list)
-                if spike_t[spk_list[j]] - spike_t[spk_list[j-1]] <= delta_t_sep
-                    push!(curr_cluster, spk_list[j])
-                else
-                    push!(clusters, curr_cluster)
-                    curr_cluster = Int[spk_list[j]]
-                end
-            end
-            push!(clusters, curr_cluster)
+            length(spk_list) < 2 && continue
+            rel_t = Float64[spike_t[s] - t_seed for s in spk_list]
+            lam_curr = Float64[lam_all[s] for s in spk_list]
 
-            for cl in clusters
-                n_cl = length(cl)
-                t_bar = sum(spike_t[s] for s in cl) / Float64(n_cl)
-                mu_p = t_bar - t_seed
+            ok, mu_p, sig_p, a_p, llr_p, nw_p = cusum_fit_top_packet(
+                rel_t, lam_curr, 1.0, 0.0, tau_ref; use_gap=false
+            )
+            !ok && continue
 
-                # Negative Binomial log-evidence against instantaneous OU null
-                sum_w = 0.0
-                for s in cl
-                    dt = spike_t[s] - t_bar
-                    sum_w += exp(-0.5 * (dt * dt) / var_prior)
-                end
-                a_post = (alpha_a + sum_w) / (beta_a + 1.0)
-
-                llr_p = 0.0
-                for s in cl
-                    t_s = spike_t[s]
-                    dt = t_s - t_bar
-                    lam_s = if ou_ctx !== nothing
-                        exp(evaluate_background_log_intensity(ou_ctx, bg_rates, c, t_s))
-                    else
-                        min_prior = 1.0 / (1.0 + T_total)
-                        (c <= length(bg_rates)) ? max(bg_rates[c], min_prior) : 0.5
-                    end
-                    bump = a_post * exp(-0.5 * (dt * dt) / var_prior) / (sqrt(2π) * sigma_prior)
-                    llr_p += log(max(bump / lam_s, 1.0))
-                end
-                # Exact Centroid Latency Marginalization Factor: -0.5 * ln(n_p)
-                llr_p -= 0.5 * log(Float64(n_cl))
-
-                net_ev = llr_p - log(beta_a + 1.0)
-                push!(cand_pkts, (chan=c, spikes=cl, mu=mu_p, a_post=a_post, llr=llr_p, net_evidence=net_ev))
-            end
+            net_ev = llr_p - (1.0 + 1.5 * log(Float64(max(1, nw_p))) + partner_chan_pen)
+            net_ev <= 0.0 && continue
+            win_r = 3.5 * sig_p
+            win_spks = Int[spk_list[j] for j in eachindex(rel_t) if abs(rel_t[j] - mu_p) <= win_r]
+            push!(cand_pkts, (chan=c, spikes=win_spks, mu=mu_p, var=sig_p * sig_p, a_post=a_p, llr=llr_p, nw=nw_p, net_evidence=net_ev))
         end
 
         length(cand_pkts) < req_pkts && continue
@@ -214,16 +283,17 @@ function detect_and_birth_new_motifs!(
         # Sort candidate packets by descending net log-evidence
         sort!(cand_pkts, by=p -> p.net_evidence, rev=true)
 
-        # Prefix search maximizing joint net log-evidence under dynamic envelope
+        # Prefix search maximizing amortized net log-evidence under data-driven E_max
         best_k = 0
         best_E_net = -Inf
         best_pkts = Packet[]
         best_tax_total = 0.0
         best_llr_sum = 0.0
+        best_tax_dict = 0.0
+        best_M_slots = 1.0
+        best_log_comb = 0.0
 
-        E_total = length(occurrences)
-        tax_crp = log(max(1.0, Float64(E_total)) / max(1e-6, gamma_motif))
-
+        T_span_data = isempty(spike_t) ? T_total : max(spike_t[end] - spike_t[1], 1e-6)
         max_prefix = min(K_cand, 50)
         for k in req_pkts:max_prefix
             prefix = cand_pkts[1:k]
@@ -232,33 +302,50 @@ function detect_and_birth_new_motifs!(
                 n_distinct < req_chans && continue
             end
 
-            # Construct temporary packets to compute exact envelope via update_motif_bounds!
             pkts_cand = [
-                Packet(p, prefix[p].chan, prefix[p].mu, var_prior, prefix[p].a_post)
+                Packet(p, prefix[p].chan, prefix[p].mu, prefix[p].var, prefix[p].a_post)
                 for p in 1:k
             ]
             temp_m = PurePacketMotif(0, pkts_cand, R_current, N_channels)
             update_motif_bounds!(temp_m; bg_rates=bg_rates)
 
-            W_eff = max(temp_m.W_window, 6.0 * sigma_prior)
-            tax_per_pkt = log(W_eff / (sqrt(2π) * sigma_prior)) + log(beta_a + 1.0)
-            tax_chan = -compute_motif_channel_log_prior(temp_m.chan_to_packets, k, N_channels, W_eff; sigma_prior=sigma_prior)
-            tax_dict = max(0.0, tax_crp) + k * tax_per_pkt + tax_chan
-            tax_e0 = log((beta_m + T_total) / max(W_eff, 1e-6)) + log(1.0 / alpha_m)
-
-            # Exact Combinatorial Model Selection Prior: ln \binom{K_cand}{k}
+            mu_bar_cand = compute_motif_mu_center(temp_m.packets)
+            delta_tau = compute_motif_timing_resolution(temp_m.packets)
+            W_cand = max(temp_m.W_window, 4.0 * delta_tau)
+            M_slots = max(1.0, T_span_data / max(delta_tau, 1e-6))
+            N_e_cand = sum(prefix[p].nw for p in 1:k)
             log_comb = loggamma(K_cand + 1) - loggamma(k + 1) - loggamma(K_cand - k + 1)
-            tax_total = occam_motif !== nothing ? occam_motif : (tax_dict + tax_e0 + log_comb)
+
+            N_total_ch = sum(chan_counts[c] for c in keys(temp_m.chan_to_packets); init=0)
+            A_sum_cand = sum(prefix[p].a_post for p in 1:k)
+            E_max = max(1.0, min(T_span_data / (2.0 * W_cand), Float64(N_total_ch) / max(A_sum_cand, 1e-6)))
+            occ_density_cand = (Float64(length(occurrences)) + E_max) / max(T_span_data, 1e-6)
+
+            tax_pkt_cont = sum(
+                begin
+                    pkt_c = temp_m.packets[p]
+                    c_p = pkt_c.channel
+                    bg_r_c = (c_p <= length(bg_rates)) ? bg_rates[c_p] : 0.5
+                    sig_c = sqrt(pkt_c.var)
+                    ex_rate_c, ov_sum_c = compute_same_channel_interference(pkt_c.mu, sig_c, c_p, temp_m.packets, temp_m.chan_to_packets; exclude_pkt_id=p)
+                    compute_packet_continuous_and_gap_tax(
+                        pkt_c.mu, sig_c, mu_bar_cand, prefix[p].nw;
+                        occ_density=occ_density_cand, bg_rate=bg_r_c, a_p=prefix[p].a_post,
+                        extra_rate=ex_rate_c, overlap_sum=ov_sum_c
+                    )
+                end
+                for p in 1:k
+            )
+            tax_chan = -compute_motif_channel_log_prior(temp_m.chan_to_packets, N_channels)
+            tax_dict = tax_pkt_cont + tax_chan
+
+            tax_total = if occam_motif !== nothing
+                occam_motif
+            else
+                (tax_dict + log_comb) / E_max + log(max(1.0, M_slots / E_max)) + 1.0 + 0.5 * log(Float64(max(1, N_e_cand)))
+            end
 
             llr_sum = sum(prefix[p].llr for p in 1:k)
-            if occam_motif === nothing
-                A_m_cand = sum(prefix[p].a_post for p in 1:k)
-                N_e_cand = sum(length(prefix[p].spikes) for p in 1:k)
-                delta_motor = alpha_c * log(beta_c / (beta_c + A_m_cand)) +
-                              loggamma(alpha_c + Float64(N_e_cand)) - loggamma(alpha_c) -
-                              Float64(N_e_cand) * log(beta_c + A_m_cand)
-                llr_sum += delta_motor
-            end
             E_net = llr_sum - tax_total
 
             if E_net > best_E_net
@@ -267,6 +354,108 @@ function detect_and_birth_new_motifs!(
                 best_pkts = pkts_cand
                 best_tax_total = tax_total
                 best_llr_sum = llr_sum
+                best_tax_dict = tax_dict
+                best_M_slots = M_slots
+                best_log_comb = log_comb
+            end
+        end
+
+        if seed_cache !== nothing && isfinite(best_E_net) && best_E_net <= 0.0
+            D_rej = -best_E_net
+            seed_cache[s_key] = (lam_geo, lam_geo * exp(-D_rej / Float64(max(1, nw_win))))
+        end
+
+        # Verify actual occurrences across the recording before accepting birth (when occam_motif === nothing)
+        kept_taus = Float64[t_seed]
+        if best_k >= req_pkts && best_E_net > 0.0 && occam_motif === nothing
+            cand_m = PurePacketMotif(0, best_pkts, R_current, N_channels)
+            update_motif_bounds!(cand_m; bg_rates=bg_rates)
+            tau_min_c = max(0.0, -cand_m.delta_left)
+            tau_max_c = max(tau_min_c, T_total - cand_m.delta_right)
+            A_sum_c = sum(p.mass for p in best_pkts; init=0.0)
+            sig_max_c = maximum(sqrt(p.var) for p in best_pkts)
+            win_r_c = 3.5 * sig_max_c
+            delta_tau_c = compute_motif_timing_resolution(best_pkts)
+
+            v_tau_c = Float64[]; v_idx_c = Int[]
+            @inbounds for s_i in 1:N_spikes
+                c_s = spike_neuron[s_i]
+                (1 <= c_s <= N_channels && !isempty(cand_m.chan_to_packets[c_s])) || continue
+                for p_i in cand_m.chan_to_packets[c_s]
+                    tv = spike_t[s_i] - best_pkts[p_i].mu
+                    (tau_min_c <= tv <= tau_max_c) || continue
+                    push!(v_tau_c, tv); push!(v_idx_c, s_i)
+                end
+            end
+            if length(v_tau_c) < 2
+                continue
+            end
+            perm_v = sortperm(v_tau_c)
+            v_tau_c = v_tau_c[perm_v]; v_idx_c = v_idx_c[perm_v]
+            lam_tot_c = sum((c <= length(bg_rates) ? max(bg_rates[c], min_prior) : 0.5) * length(cand_m.chan_to_packets[c]) for c in 1:N_channels if !isempty(cand_m.chan_to_packets[c]); init=0.0)
+
+            cand_occs = Tuple{Float64, Float64, Int}[]
+            @inline function check_cand_occ(a0::Int, a1::Int)
+                (a1 - a0 + 1) < 2 && return
+                tc = clamp(median(view(v_tau_c, a0:a1)), tau_min_c, tau_max_c)
+                i_lo = searchsortedfirst(spike_t, tc + cand_m.delta_left)
+                i_hi = searchsortedlast(spike_t, tc + cand_m.delta_right)
+                i_lo > i_hi && return
+                llr_o = -A_sum_c; cnt_o = 0
+                @inbounds for j in i_lo:i_hi
+                    c_j = spike_neuron[j]
+                    (1 <= c_j <= N_channels && !isempty(cand_m.chan_to_packets[c_j])) || continue
+                    rate_j = 0.0
+                    for p_i in cand_m.chan_to_packets[c_j]
+                        pkt_j = best_pkts[p_i]
+                        dt_j = (spike_t[j] - tc) - pkt_j.mu
+                        abs(dt_j) <= 3.5 * sqrt(pkt_j.var) || continue
+                        rate_j += pkt_j.mass * exp(-0.5 * (dt_j * dt_j) / pkt_j.var) / (sqrt(2π) * sqrt(pkt_j.var))
+                    end
+                    if rate_j > 0.0
+                        llr_o += log(1.0 + rate_j / lam_all[j])
+                        cnt_o += 1
+                    end
+                end
+                llr_o > 0.0 && cnt_o >= 2 && push!(cand_occs, (tc, llr_o, cnt_o))
+            end
+
+            exc_c = 1.0; i0_c = 1; pexc_c = 1.0; pi1_c = 1
+            @inbounds for i in 2:length(v_tau_c)
+                lam_prev = max(lam_tot_c, Float64(best_k) * lam_all[v_idx_c[i - 1]])
+                lam_curr = max(lam_tot_c, Float64(best_k) * lam_all[v_idx_c[i]])
+                en_c = exc_c + 1.0 - 0.5 * (lam_prev + lam_curr) * (v_tau_c[i] - v_tau_c[i - 1])
+                if en_c < pexc_c
+                    check_cand_occ(i0_c, pi1_c)
+                    exc_c = 1.0; i0_c = i; pexc_c = 1.0; pi1_c = i
+                else
+                    exc_c = en_c
+                    if exc_c > pexc_c; pexc_c = exc_c; pi1_c = i; end
+                end
+            end
+            check_cand_occ(i0_c, pi1_c)
+
+            sort!(cand_occs, by=x -> x[2], rev=true)
+            empty!(kept_taus)
+            kept_llrs = Float64[]; kept_cnts = Int[]
+            sep_c = max(delta_tau_c, cand_m.delta_right - cand_m.delta_left)
+            for (tc, l_o, c_o) in cand_occs
+                if all(t0 -> abs(tc - t0) > sep_c, kept_taus)
+                    push!(kept_taus, tc); push!(kept_llrs, l_o); push!(kept_cnts, c_o)
+                end
+            end
+            E_found_c = length(kept_taus)
+            E_found_c == 0 && continue
+            T_eff_c = compute_effective_motif_duration(ou_ctx, 0, tau_min_c, tau_max_c)
+            M_slots_c = max(Float64(E_found_c), T_eff_c / max(delta_tau_c, 1e-6))
+            tax_occs_c = compute_motif_occurrences_tax(M_slots_c, E_found_c, kept_cnts)
+            E_net_full = sum(kept_llrs) - tax_occs_c - best_tax_dict
+            if E_net_full <= 0.0
+                if seed_cache !== nothing
+                    D_rej = -E_net_full
+                    seed_cache[s_key] = (lam_geo, lam_geo * exp(-D_rej / Float64(max(1, nw_win))))
+                end
+                continue
             end
         end
 
@@ -303,6 +492,7 @@ function detect_and_birth_new_motifs!(
             for orig_p in 1:best_k
                 new_p = get(pkt_id_map, orig_p, orig_p)
                 for s_idx in cand_pkts[orig_p].spikes
+                    assign[s_idx].event_id == 0 || continue
                     assign[s_idx] = SpikeAssignment(next_eid, new_p)
                     push!(new_occ.members, s_idx)
                     new_occ.counts[new_p] += 1
@@ -316,10 +506,30 @@ function detect_and_birth_new_motifs!(
             end
             occurrences[next_eid] = new_occ
             n_motifs_birthed += 1
+            if birthed_seed_info !== nothing
+                birthed_seed_info[new_mid] = (sd.chan, anchor_idx, lam_geo, nw_win)
+            end
             n_units = length(Set(p.channel for p in best_pkts))
             println(@sprintf("   --> [Level 3 Motif Birthed] Motif ID: %d | Packets: %d across %d units | Tau: %.2fs | Span: %.1fms (LLR: %.1f > Tax: %.1f, Net: +%.1f)",
                     new_mid, length(best_pkts), n_units, tau_new, new_motif.W_window * 1000.0, best_llr_sum, best_tax_total, best_E_net))
-            break
+
+            # Update running explained rate lam_all at this motif's occurrences before evaluating further seeds
+            for tc in kept_taus
+                i_lo_u = searchsortedfirst(spike_t, tc + new_motif.delta_left)
+                i_hi_u = searchsortedlast(spike_t, tc + new_motif.delta_right)
+                @inbounds for j in i_lo_u:i_hi_u
+                    c_j = spike_neuron[j]
+                    (1 <= c_j <= N_channels && !isempty(new_motif.chan_to_packets[c_j])) || continue
+                    for p_i in new_motif.chan_to_packets[c_j]
+                        pkt_j = new_motif.packets[p_i]
+                        dt_j = (spike_t[j] - tc) - pkt_j.mu
+                        abs(dt_j) <= 3.5 * sqrt(pkt_j.var) || continue
+                        rate_val = pkt_j.mass * exp(-0.5 * (dt_j * dt_j) / pkt_j.var) / (sqrt(2π) * sqrt(pkt_j.var))
+                        lam_all[j] += rate_val
+                        pooled_lam[j] += rate_val
+                    end
+                end
+            end
         end
     end
 
@@ -435,6 +645,7 @@ function prune_dead_motifs!(
     alpha_m::Float64=0.05,
     beta_m::Float64=1.0,
     sigma_prior::Float64=0.015,
+    pruned_deficits::Union{Nothing, Dict{Int, Float64}}=nothing,
     rng::AbstractRNG=Random.default_rng()
 )::Vector{Int}
     # 1. Map each motif to its list of active occurrences
@@ -482,22 +693,27 @@ function prune_dead_motifs!(
                 update_motif_bounds!(m; bg_rates=bg_rates)
                 W_eff = max(m.W_window, 6.0 * sigma_prior)
                 tax_crp = log(max(1.0, Float64(E_total)) / max(1e-6, gamma_motif))
-                tax_per_pkt = log(W_eff / (sqrt(2π) * sigma_prior)) + log(beta_a + 1.0)
                 N_chans = (bg_rates !== nothing) ? length(bg_rates) : length(m.chan_to_packets)
-                tax_chan = -compute_motif_channel_log_prior(m.chan_to_packets, P_m, N_chans, W_eff; sigma_prior=sigma_prior)
-                tax_dict = max(0.0, tax_crp) + P_m * tax_per_pkt + tax_chan
-
-                centroid_tax = 0.5 * sum(
+                tax_chan = -compute_motif_channel_log_prior(m.chan_to_packets, N_chans)
+                mu_bar_m = compute_motif_mu_center(m.packets)
+                occ_density_live = Float64(E_total) / max(T_total, 1e-6)
+                tax_pkt_cont = sum(
                     begin
                         N_p = sum(occ.counts[p] for occ in occs; init=0)
-                        log(Float64(max(1, N_p)))
+                        pkt_m = m.packets[p]
+                        c_p = pkt_m.channel
+                        bg_r_m = (bg_rates !== nothing && c_p <= length(bg_rates)) ? bg_rates[c_p] : -1.0
+                        sig_m = sqrt(pkt_m.var)
+                        ex_rate_m, ov_sum_m = compute_same_channel_interference(pkt_m.mu, sig_m, c_p, m.packets, m.chan_to_packets; exclude_pkt_id=p)
+                        compute_packet_continuous_and_gap_tax(pkt_m.mu, sig_m, mu_bar_m, N_p; E_occ=Float64(E_m), occ_density=occ_density_live, bg_rate=bg_r_m, a_p=pkt_m.mass, extra_rate=ex_rate_m, overlap_sum=ov_sum_m)
                     end
                     for p in 1:P_m
                 )
+                tax_dict = max(0.0, tax_crp) + tax_pkt_cont + tax_chan
 
                 if E_m == 1
-                    # Guard 2 & 3: Evaluate exact combinatorial model prior and centroid
-                    # marginalization factor across singleton E_m == 1 on reference pool D_bg ∪ S_{anchor}.
+                    # Guard 2 & 3: Evaluate exact combinatorial model prior
+                    # across singleton E_m == 1 on reference pool D_bg ∪ S_{anchor}.
                     anchor_occ = occs[1]
                     reach = max(W_eff, 0.75)
                     K_cand = count_candidate_clusters_in_window(
@@ -507,10 +723,7 @@ function prune_dead_motifs!(
                         continue # Reversibility guard: single-step birth unreachable (alpha_death = 0)
                     end
                     log_comb = loggamma(K_cand + 1) - loggamma(P_m + 1) - loggamma(K_cand - P_m + 1)
-                    tax_dict += log_comb + centroid_tax
-                else
-                    # E_m >= 2: Exact generative dictionary prior matching Level m=1 packet discovery
-                    tax_dict += centroid_tax
+                    tax_dict += log_comb
                 end
 
                 n_tot_occ_spk = sum(length(occ.members) for occ in occs)
@@ -518,39 +731,32 @@ function prune_dead_motifs!(
 
                 tau_min = max(0.0, -m.delta_left)
                 tau_max = max(tau_min, T_total - m.delta_right)
-                T_span = max(tau_max - tau_min, 1e-6)
                 T_eff_m = compute_effective_motif_duration(ou_ctx, mid, tau_min, tau_max)
-                tax_e0 = log((beta_m + T_eff_m) / max(W_eff, 1e-6)) + log(1.0 / alpha_m)
+                delta_tau = compute_motif_timing_resolution(m.packets; sigma_prior=sigma_prior)
+                M_slots = max(Float64(E_m), T_eff_m / max(delta_tau, 1e-6))
+                tax_occs_total = compute_motif_occurrences_tax(M_slots, E_m, (length(occ.members) for occ in occs))
 
                 mask = active_mask !== nothing ? active_mask : trues(size(m.W, 1))
-                net_occ_evidence = 0.0
+                net_occ_evidence = -tax_occs_total
 
-                for (idx_e, occ) in enumerate(occs)
+                for occ in occs
                     delta_ln_M = calc_marginal_log_evidence(
                         m, occ.counts, occ.members, occ.tau, occ.u,
                         spike_t, assign, bg_rates, mask;
-                        alpha_c=alpha_c, beta_c=beta_c, ou_ctx=ou_ctx
+                        ou_ctx=ou_ctx
                     )
                     y_m = evaluate_motif_log_intensity(ou_ctx, mid, occ.tau)
-
-                    if idx_e == 1
-                        tax_occ_e = tax_e0 - y_m
-                    else
-                        ratio_E = Float64(idx_e) / (alpha_m + Float64(idx_e) - 1.0)
-                        tax_occ_e = log((beta_m + T_eff_m) * ratio_E / max(T_span, 1e-6)) - y_m
-                    end
-                    net_occ_evidence += (delta_ln_M + y_m - tax_occ_e)
+                    net_occ_evidence += (delta_ln_M + y_m)
                 end
 
                 # Net log-evidence of keeping the motif:
                 # E_net = \sum_e [ Δln M(e) + y_m(τ_e) - Tax_Occam(e) ] - Tax_dict(m)
                 E_net = net_occ_evidence - tax_dict
 
-                # Reverse jump (m, {e}) -> ∅ evaluated under exact potential reciprocity:
-                # ln α_death = min(0, -E_net)
-                log_alpha = min(0.0, -E_net)
+                # Soft stochastic death only when net evidence favors removing (E_net < 0)
+                ln_R_death = -E_net
 
-                if log(rand(rng)) < log_alpha
+                if ln_R_death > 0.0 && rand(rng) < (1.0 - exp(-ln_R_death))
                     # Accept symmetric joint death jump: release all assigned spikes to background and delete m
                     for occ in occs
                         for s_idx in occ.members
@@ -566,6 +772,9 @@ function prune_dead_motifs!(
                     end
                     delete!(motifs, mid)
                     push!(dead_mids, mid)
+                    if pruned_deficits !== nothing
+                        pruned_deficits[mid] = max(0.0, -E_net)
+                    end
                     println(@sprintf("   --> [Level 3 Motif Pruned] Motif ID: %d (Joint Motif Death: E_net: %.1f < 0 | Ev: %.1f, DictTax: %.1f)",
                             mid, E_net, net_occ_evidence, tax_dict))
                 end

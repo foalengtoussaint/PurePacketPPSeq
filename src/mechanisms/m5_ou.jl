@@ -319,7 +319,7 @@ function sample_occurrence_amplitudes!(
         N_e = sum(occ.counts; init=0)
         shape_post = alpha_c + Float64(N_e)
         rate_post = alpha_c + m_mass
-        occ.amplitude = rand(rng, Gamma(shape_post, 1.0 / max(rate_post, 1e-12)))
+        occ.amplitude = shape_post / max(rate_post, 1e-12)
     end
 end
 

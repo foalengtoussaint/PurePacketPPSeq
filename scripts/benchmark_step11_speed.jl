@@ -9,7 +9,7 @@ data = load_awake_spikes()
 ck_path = joinpath(@__DIR__, "checkpoint_pure_packet_cold_start_100sweeps.jls")
 model = resume_model_from_checkpoint(ck_path, data; R_max=4)
 
-println("Benchmarking Step 11 (detect_and_birth_or_split_packets!) across all $(length(model.motifs)) motifs...")
+println("Benchmarking Step 11 (detect_and_birth_packets!) across all $(length(model.motifs)) motifs...")
 
 
 
@@ -18,7 +18,7 @@ for (mid, pm) in sort(collect(model.motifs), by=x->x[1])
     occ_list = [occ for occ in values(model.occurrences) if occ.motif == mid]
     isempty(occ_list) && continue
     t0 = time()
-    PurePacketPPSeq.detect_and_birth_or_split_packets!(
+    PurePacketPPSeq.detect_and_birth_packets!(
         pm, occ_list, data.t, data.neuron, model.assign, model.bg_rates, data.N_channels;
         chan_spikes=data.chan_to_spikes, ou_ctx=model.ou_ctx, sigma_prior=0.015,
         alpha_a=1.0, beta_a=1.0,

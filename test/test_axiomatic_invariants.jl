@@ -54,16 +54,16 @@ println("=================================================================")
         proposal_support = max(max_surv - min_surv, 6.0 * sigma_prior)
         
         # Sub-test 1A (i): New Channel Birth / Death Two-Part MDL Reciprocity
-        tax_chan_p = compute_channel_tax_birth(cand_chan, m.chan_to_packets, length(m.packets), N_chans, proposal_support; sigma_prior=sigma_prior)
+        tax_chan_p = compute_channel_tax_birth(cand_chan, m.chan_to_packets, N_chans)
         m_with_cand = PurePacketMotif(1, [surv_pkts..., Packet(4, cand_chan, cand_mu, var_prior, 1.0)], 1, N_chans; W_window=0.40)
-        tax_chan_death = compute_channel_tax_death(cand_chan, m_with_cand.chan_to_packets, length(m_with_cand.packets), N_chans, proposal_support; sigma_prior=sigma_prior)
+        tax_chan_death = compute_channel_tax_death(cand_chan, m_with_cand.chan_to_packets, N_chans)
         @test isapprox(tax_chan_p, tax_chan_death, atol=1e-14)
 
-        # Sub-test 1A (ii): Existing Channel Multi-Packet Two-Part MDL + Tonks Reciprocity
+        # Sub-test 1A (ii): Existing Channel Multi-Packet Two-Part MDL Reciprocity
         cand_chan_exist = 2
-        tax_chan_exist_birth = compute_channel_tax_birth(cand_chan_exist, m.chan_to_packets, length(m.packets), N_chans, proposal_support; sigma_prior=sigma_prior)
+        tax_chan_exist_birth = compute_channel_tax_birth(cand_chan_exist, m.chan_to_packets, N_chans)
         m_with_exist = PurePacketMotif(1, [surv_pkts..., Packet(4, cand_chan_exist, 0.150, var_prior, 1.0)], 1, N_chans; W_window=0.40)
-        tax_chan_exist_death = compute_channel_tax_death(cand_chan_exist, m_with_exist.chan_to_packets, length(m_with_exist.packets), N_chans, proposal_support; sigma_prior=sigma_prior)
+        tax_chan_exist_death = compute_channel_tax_death(cand_chan_exist, m_with_exist.chan_to_packets, N_chans)
         @test isapprox(tax_chan_exist_birth, tax_chan_exist_death, atol=1e-14)
 
         tax_occam_p = log(proposal_support / (sqrt(2π) * sigma_prior)) + log(beta_a + E_m) + tax_chan_p
@@ -117,7 +117,7 @@ println("=================================================================")
         centroid_tax = 0.5 * P_new * log(1.0) # n_p = 1 single spike per packet in benchmark
         pkts_m3 = [Packet(p, p, 0.03 * (p - 1), var_prior, 1.0) for p in 1:P_new]
         m3_temp = PurePacketMotif(1, pkts_m3, 1, N_chans; W_window=W_window)
-        tax_chan_m3 = -compute_motif_channel_log_prior(m3_temp.chan_to_packets, P_new, N_chans, W_window; sigma_prior=sigma_prior)
+        tax_chan_m3 = -compute_motif_channel_log_prior(m3_temp.chan_to_packets, N_chans)
         tax_occam_motif = tax_crp + P_new * tax_per_pkt + tax_chan_m3 + tax_e0 + tax_comb + centroid_tax
         
         # Synthetic burst evidence

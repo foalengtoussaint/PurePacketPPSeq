@@ -333,7 +333,7 @@ res = @timed begin
     for (mid, pm) in motifs
         occ_list = [occ for occ in values(occurrences) if occ.motif == mid]
         isempty(occ_list) && continue
-        PurePacketPPSeq.detect_and_birth_or_split_packets!(
+        PurePacketPPSeq.detect_and_birth_packets!(
             pm, occ_list, spike_t, spike_neuron, assign, bg_rates, N_channels;
             chan_spikes=chan_to_spikes, ou_ctx=ou_ctx, sigma_prior=0.015,
             alpha_a=alpha_a, beta_a=beta_a,
