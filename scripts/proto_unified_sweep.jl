@@ -449,6 +449,34 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
 
         n_m_birth = 0; n_o_birth = 0; n_p_birth = 0; n_swaps = 0; n_assign = 0; n_tried_m = 0; n_tried_m_asgn = 0; n_killed_in_sw = 0
         motif_decay = Dict{Int, NamedTuple{(:n_seen, :N_tot_ch, :E_max, :ev, :tax_dict), Tuple{Int, Int, Float64, Float64, Float64}}}()
+        # Initialize carried-over motifs at f=1 (E_hat = E_cur) under the same unified in-sweep rule
+        for (mid_c, m_c) in motifs
+            ol_c = get(motif_occs_tau, mid_c, Tuple{Float64, Int}[])
+            isempty(ol_c) && continue
+            occ_dens_c = Float64(length(occurrences)) / max(ds.T_total, 1e-6)
+            E_c = length(ol_c)
+            tax_ch_c = -PurePacketPPSeq.compute_motif_channel_log_prior(m_c.chan_to_packets, N_ch)
+            tax_pkt_c = 0.0
+            for pq in m_c.packets
+                sw_q = sqrt(2π) * sqrt(pq.var)
+                gap_q = minimum((abs(pq.mu - pr.mu) for pr in m_c.packets if pr.id != pq.id); init=abs(pq.mu))
+                tax_pkt_c += bg_rates[pq.channel] * sw_q + PurePacketPPSeq.compute_packet_continuous_and_gap_tax(
+                    gap_q, sqrt(pq.var), 0.0, max(1, round(Int, pq.mass * E_c));
+                    E_occ=Float64(E_c), occ_density=occ_dens_c, bg_rate=max(bg_rates[pq.channel], 1e-12), a_p=pq.mass
+                )
+            end
+            ev_c = 0.0
+            for (_, eid_c) in ol_c
+                haskey(occurrences, eid_c) || continue
+                oc = occurrences[eid_c]
+                add_occ_to_rates!(oc, m_c; sign=-1.0, refresh=false)
+                sc = score_occ_against_lam(oc.tau, oc.amplitude, m_c, E_c)
+                isfinite(sc) && (ev_c += sc)
+                add_occ_to_rates!(oc, m_c; sign=1.0, refresh=false)
+            end
+            N_ch_c = max(1, sum(length(ds.chan_to_spikes[ch]) for ch in unique(p.channel for p in m_c.packets); init=0))
+            motif_decay[mid_c] = (n_seen=N_ch_c, N_tot_ch=N_ch_c, E_max=1.0, ev=ev_c, tax_dict=tax_ch_c + tax_pkt_c)
+        end
 
         function kill_motif_in_sweep!(mid_k::Int)
             haskey(motifs, mid_k) || return
@@ -484,7 +512,7 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
         end
 
         # Release an occurrence's assigned spikes back to background (assumes it is already unmasked from rates)
-        function release_old_occ!(old_eid::Int)
+        function release_old_occ!(old_eid::Int; ev_drop::Float64=0.0)
             haskey(occurrences, old_eid) || return
             oo = occurrences[old_eid]
             if haskey(motifs, oo.motif)
@@ -507,6 +535,10 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
                 if st_o !== nothing
                     motif_stats[oo.motif] = (n=st_o.n, s1=st_o.s1, s2=st_o.s2, c_tot=max(0.0, st_o.c_tot - oo.amplitude))
                 end
+                if haskey(motif_decay, oo.motif)
+                    md_r = motif_decay[oo.motif]
+                    motif_decay[oo.motif] = (n_seen=md_r.n_seen, N_tot_ch=md_r.N_tot_ch, E_max=md_r.E_max, ev=md_r.ev - ev_drop, tax_dict=md_r.tax_dict)
+                end
                 if haskey(motif_occs_tau, oo.motif)
                     filter!(x -> x[2] != old_eid, motif_occs_tau[oo.motif])
                     # Immediate zero-occurrence motif deletion (no dead weight carried through the sweep)
@@ -516,6 +548,7 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
                         end
                         delete!(motif_occs_tau, oo.motif)
                         delete!(motif_stats, oo.motif)
+                        delete!(motif_decay, oo.motif)
                         delete!(motifs, oo.motif)
                     end
                 end
@@ -773,7 +806,7 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
                 n_assign += 1
             elseif kind == 2
                 if unmasked_old
-                    release_old_occ!(old_eid)
+                    release_old_occ!(old_eid; ev_drop=old_dlp)
                     unmasked_old = false
                     n_swaps += 1
                 end
@@ -859,6 +892,10 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
                     end
                 end
                 refresh_S_from!(S, ds.t, lam_pool, first_idx)
+                if haskey(motif_decay, mid_p)
+                    md_p = motif_decay[mid_p]
+                    motif_decay[mid_p] = (n_seen=md_p.n_seen, N_tot_ch=md_p.N_tot_ch, E_max=md_p.E_max, ev=md_p.ev + best_new_pkt.dlp, tax_dict=md_p.tax_dict)
+                end
                 n_p_birth += 1
             end
 
@@ -888,7 +925,7 @@ function run_prototype(label::String, ds::SpikeDataset; sweeps::Int=10, seed::In
                     end
                     if cand !== nothing && rand(rng) < sigmoid(cand.score - (old_dlp - old_dict_share))
                         if unmasked_old
-                            release_old_occ!(old_eid)
+                            release_old_occ!(old_eid; ev_drop=old_dlp)
                             unmasked_old = false
                             n_swaps += 1
                         end
